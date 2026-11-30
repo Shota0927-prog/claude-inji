@@ -20,6 +20,7 @@
 //  発注: 成立した確定 5分足の終わりに成行 (process_orders_on_close = false → 次の足の始値で約定)。1 待機 1 発注、同時保有 1、反転なし。
 //    保有中・LONG と SHORT が同じ足で成立・上位足フィルター不許可・発注開始前 / 助走中は見送り (その待機は終了)。
 //  SL / TP: 実際の約定価格から ± X (5 / 10 / 15 ドル。strategy.exit の profit / loss をティック数で指定)。
+//  ZCTS-1c: 異常な根拠は接触候補・接触の帯の更新にも使わない。異常な候補への到達だけでは接触中にしない。異常な根拠だけに由来する接触中は解除する。
 //  ZCTS-1b: (1) 足の開始時点で待機中だった方向は、その足で待機が終わっても同じ足の接触から新しい待機を始めない。(2) ZD (状態 8 / 9) / ZE (状態 9) の
 //    データ異常の足は、その根拠を武装・待機の開始・発注に使わない (旧 Zone の保持は変えない。見送り「データ異常」)。(3) TE の設定矛盾の停止は TE を選んだときの 5分基準だけ。
 strategy("ZoneConfluenceTimingStrategyXAU", shorttitle = "ZCTS-XAU", overlay = true,
@@ -1290,6 +1291,7 @@ type ZtU
     int    nSat  = 0           // 条件成立
     int    nOrd  = 0           // 発注
     int    nFill = 0           // 約定
+    int    nBadOn = 0          // ZCTS-1c: 異常な根拠だけに由来する接触中を解除した回数 (離脱には数えない)
     array<int> nSk             // 見送り: 0 待機中の接触 / 1 保有中 / 2 両方向同時 / 3 上位足フィルター / 4 発注開始前・助走 / 5 不正足 / 6 データ異常
 
 type ZcSt
@@ -2008,7 +2010,7 @@ f_ztTouch(ZtU u, int h, int l) =>
             int   g  = array.get(zsG, i)
             ZsIdx ix = f_zsIxOf(g)
             int   m  = array.size(ix.z)
-            if m > 0
+            if m > 0 and not array.get(ztBadG, g)
                 int j = f_zsLower(ix, l - ix.maxW)
                 while j < m and array.get(ix.bot, j) <= h
                     LbZone z = array.get(ix.z, j)
@@ -2017,7 +2019,7 @@ f_ztTouch(ZtU u, int h, int l) =>
                         array.push(zsTz, z)
                         array.push(zsTg, g)
                     j += 1
-    else if k > 1
+    else if k > 1 and not f_ztAnyBad(zsG)
         array<int>    ord = f_ztOrd()
         array<int>    jj  = array.new_int(k, 0)
         array<int>    iL  = array.new_int(k, 0)
@@ -2055,15 +2057,17 @@ f_ztTouch(ZtU u, int h, int l) =>
     int(array.size(zsTz) / f_ztK())
 
 // 候補 t 番目 (Zone の並び zs・根拠 ID gs、1 個 = kk 個) の今の共通区間。[下端, 上端, 状態]: 状態 1 = 有効 / 0 = 候補でない
-//  (Zone の失効・根拠 ID の変化・向き・重なりの消滅) / 2 = ZB の帯が不明
+//  (Zone の失効・根拠 ID の変化・向き・重なりの消滅) / 2 = ZB の帯が不明 / 3 = 構成根拠のどれかがこの足でデータ異常 (ZCTS-1c。候補でない・優先)
 f_ztBand(array<LbZone> zs, array<int> gs, int t, int kk, int d) =>
     int  cl  = 0
     int  ct  = 0
     bool ma  = false
     bool ok  = true
+    bool bd  = false
     for j = 0 to kk - 1
         LbZone z = array.get(zs, t * kk + j)
         int    g = array.get(gs, t * kk + j)
+        bd := bd or array.get(ztBadG, g)
         if z.typ == 1 and not array.get(zcMaOk, z.tf)
             ma := true
         else if not f_zsOk(z, g, d)
@@ -2071,10 +2075,19 @@ f_ztBand(array<LbZone> zs, array<int> gs, int t, int kk, int d) =>
         else
             cl := j == 0 ? z.tb : math.max(cl, z.tb)
             ct := j == 0 ? z.tt : math.min(ct, z.tt)
-    [cl, ct, ma ? 2 : ok and cl <= ct ? 1 : 0]
+    [cl, ct, bd ? 3 : ma ? 2 : ok and cl <= ct ? 1 : 0]
+
+// ZCTS-1c: 候補 t 番目の構成根拠がすべてこの足でデータ異常 (OR = 根拠が異常な Zone 1 個 / AND = 全構成根拠が異常)
+f_ztAllBad(array<int> gs, int t, int kk) =>
+    bool b = true
+    for j = 0 to kk - 1
+        b := b and array.get(ztBadG, array.get(gs, t * kk + j))
+    b
 
 // 接触中・離脱 (ZCS の f_zsContact を選択全体 × 方向へ。確定 5分足 k の [l, h] と、足 k の間に有効だった候補 (足 k-1 の処理の後の Zone) で判定)。
-//  (a) 接触中なら、最後に触れた候補のうち今も候補のものの今の帯へ接触の帯を置き直す (どれも残っていなければ前の帯のまま)。
+//  (a) 接触中なら、最後に触れた候補のうち今も候補のもの (状態 1。データ異常の根拠を含む候補は使わない) の今の帯へ接触の帯を置き直す
+//      (どれも残っていなければ前の帯のまま)。ZCTS-1c: どれも使えず、すべての候補が「構成根拠がすべて異常」なら、その接触中は異常な根拠だけに
+//      由来するので解除する (離脱には数えない。nBadOn)。一部だけ異常・失効などは従来どおり前の帯のまま離脱を待つ。
 //  (b) この足が候補帯のどれかに触れた → 接触中 (外側の計時を消し、接触の帯 = 触れた候補帯の範囲)。
 //  (c) 触れていないが接触の帯に掛かっている、または接触の帯の ZB が不明 → 接触中のまま、外側の計時をやり直す。
 //  (d) それ以外 (接触の帯の完全に外側): 帯の端からの距離 >= 離脱幅、または外側が続いている最初の足の time からこの足の time_close まで >= 離脱時間 → 離脱。
@@ -2087,9 +2100,11 @@ f_ztContact(ZtU u, int h, int l) =>
         bool kept = false
         int  hb   = 0
         int  ht   = 0
+        bool allB = nk > 0
         if nk > 0
             for t = 0 to nk - 1
                 [cl, ct, s] = f_ztBand(u.kz, u.kg, t, kk, u.d)
+                allB := allB and f_ztAllBad(u.kg, t, kk)
                 if s == 2
                     unk := true
                 else if s == 1
@@ -2099,6 +2114,10 @@ f_ztContact(ZtU u, int h, int l) =>
         if kept
             u.hb := hb
             u.ht := ht
+        else if allB
+            u.on    := false
+            u.outT  := na
+            u.nBadOn += 1
     int n = f_ztTouch(u, h, l)
     if n > 0
         int hb2 = 0
@@ -2566,13 +2585,13 @@ if hlRun and barstate.isconfirmed
 
     // ---- (3) 接触: 足 k-1 の終わりに武装した候補帯に到達 (LONG 安値 <= 上端 / SHORT 高値 >= 下端。ギャップを含む) → 接触中 (帯 = 武装した候補帯) と
     //      待機の開始 (この足の処理の開始時点で待機中なら見送り理由「待機中の接触」に数えるだけで延長も置換もしない。武装した候補の根拠がこの足で
-    //      データ異常なら「データ異常」で待機を始めない)。到達しなければ ZCS の接触中・離脱 (f_ztContact)。不正足は外側の計時をやり直すだけ
+    //      データ異常なら接触中にも待機にもしない (見送り「データ異常」、ZCTS-1c))。到達しなければ ZCS の接触中・離脱 (f_ztContact)。不正足は外側の計時をやり直すだけ
     if nU > 0
         for i = 0 to nU - 1
             ZtU u = array.get(ztUs, i)
             if bad
                 u.outT := na
-            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL)
+            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL) and not f_ztAnyBad(u.ag)
                 u.nCt  += 1
                 u.on   := true
                 u.outT := na
@@ -2582,8 +2601,6 @@ if hlRun and barstate.isconfirmed
                 u.kg   := array.copy(u.ag)
                 if u.w or array.get(w0, i)
                     f_ztSkip(u, 0)
-                else if f_ztAnyBad(u.ag)
-                    f_ztSkip(u, 6)
                 else
                     u.w     := true
                     u.wBar  := bar_index
@@ -2594,6 +2611,10 @@ if hlRun and barstate.isconfirmed
                     u.wg    := array.copy(u.ag)
                     u.nWait += 1
             else
+                // ZCTS-1c: 武装した候補の根拠がこの足でデータ異常なら、その到達では接触中・接触の帯・待機を作らない (見送り「データ異常」)。
+                //  この足は異常な根拠を除いた通常の接触管理 (f_ztContact) で扱う
+                if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL)
+                    f_ztSkip(u, 6)
                 f_ztContact(u, hT, lT)
             u.arm := false
 
@@ -2892,7 +2913,8 @@ f_ztWaitTxt(ZtU u) =>
 
 f_ztCnt(ZtU u) =>
     "接触 " + str.tostring(u.nCt) + " / 待機開始 " + str.tostring(u.nWait) + " / 期限切れ " + str.tostring(u.nExp) + " / Zone 失効で解除 " +
-         str.tostring(u.nRel) + " / 条件成立 " + str.tostring(u.nSat) + " / 発注 " + str.tostring(u.nOrd) + " / 約定 " + str.tostring(u.nFill)
+         str.tostring(u.nRel) + " / 条件成立 " + str.tostring(u.nSat) + " / 発注 " + str.tostring(u.nOrd) + " / 約定 " + str.tostring(u.nFill) +
+         " / 異常による接触解除 " + str.tostring(u.nBadOn)
 
 f_ztSkTxt(ZtU u) =>
     "待機中の接触 " + str.tostring(array.get(u.nSk, 0)) + " / 保有中 " + str.tostring(array.get(u.nSk, 1)) + " / 両方向同時 " +

@@ -16,6 +16,8 @@ is set from the bar's `sig`); that sub-block is checked against the Lab text byt
      its own broker): per-bar unit state (contact, armed band, wait, flags), counters, trades
   G / D / E. ZCTS-1b: a wait ending on a bar does not start a new one from that bar's contact / data anomalies of ZD / ZE are not used
      for arming, starting a wait or ordering (old zones kept) / the TE setting stop only for the used 5-minute base with TE selected
+  H. ZCTS-1c: unusable evidence is not used for contacts either (no lock from an unusable candidate, a lock of only unusable evidence is
+     released, a partly unusable AND lock waits for the departure)
   K. causality: a run on the first half == the first half of the full run; fills only at the next bar's open
   X. mutations of the logic that the checks must catch
 
@@ -122,7 +124,7 @@ def ustate(u):
 
 
 def ucount(u):
-    return dict(ct=u.nCt, wait=u.nWait, exp=u.nExp, rel=u.nRel, sat=u.nSat, ord=u.nOrd, fill=u.nFill, sk=tuple(u.nSk))
+    return dict(ct=u.nCt, wait=u.nWait, exp=u.nExp, rel=u.nRel, sat=u.nSat, ord=u.nOrd, fill=u.nFill, badon=u.nBadOn, sk=tuple(u.nSk))
 
 
 class Runner:
@@ -296,7 +298,7 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
     use_ma = (3 in G, 4 in G)
     dirs = ([1] if prm["ztUseL"] else []) + ([-1] if prm["ztUseS"] else []) if G else []
     U = {d: dict(on=False, hb=None, ht=None, outT=None, keys=[], arm=None, w=None,
-                 n=dict(ct=0, wait=0, exp=0, rel=0, sat=0, ord=0, fill=0), sk=[0] * 7) for d in dirs}
+                 n=dict(ct=0, wait=0, exp=0, rel=0, sat=0, ord=0, fill=0, badon=0), sk=[0] * 7) for d in dirs}
     badG = set()
     ma = [None, None]
     ma1n = 0
@@ -396,22 +398,26 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
             u = U[d]
             if bad:
                 u["outT"] = None
-            elif u["arm"] is not None and (tk(l) <= u["arm"][1] if d == 1 else tk(h) >= u["arm"][0]):
+            elif u["arm"] is not None and (tk(l) <= u["arm"][1] if d == 1 else tk(h) >= u["arm"][0]) and not anybad(u["arm"][3]):
                 a = u["arm"]
                 u["n"]["ct"] += 1
                 u.update(on=True, outT=None, hb=a[0], ht=a[1], keys=[(a[2], a[3])])
                 if u["w"] is not None or w0[d]:
                     skip(u, 0)
-                elif anybad(a[3]):
-                    skip(u, 6)
                 else:
                     u["w"] = dict(bar=k, band=(a[0], a[1]), zs=list(zip(a[2], a[3])), f=set())
                     u["n"]["wait"] += 1
             else:
+                if u["arm"] is not None and (tk(l) <= u["arm"][1] if d == 1 else tk(h) >= u["arm"][0]):
+                    skip(u, 6)            # reached an armed band whose evidence is unusable on this bar: no contact lock, no wait
                 unk = False
                 if u["on"]:
                     hull = None
+                    allbad = len(u["keys"]) > 0
                     for ids, gs in u["keys"]:
+                        allbad = allbad and all(g in badG for g in gs)
+                        if anybad(gs):
+                            continue              # a candidate with unusable evidence is not a candidate this bar
                         if any(i in (1, 2) and ma[i - 1] is None for i in ids):
                             unk = True
                             continue
@@ -422,8 +428,11 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
                                 hull = (cl, ct) if hull is None else (min(hull[0], cl), max(hull[1], ct))
                     if hull is not None:
                         u["hb"], u["ht"] = hull
+                    elif allbad:
+                        u.update(on=False, outT=None)     # the lock came only from unusable evidence
+                        u["n"]["badon"] += 1
                 hT, lT = tk(h), tk(l)
-                touched = [x for x in tuples(zp, d, lambda z, g: True) if x[0] <= hT and x[1] >= lT]
+                touched = [x for x in tuples(zp, d, lambda z, g: g not in badG) if x[0] <= hT and x[1] >= lT]
                 if touched:
                     u.update(on=True, outT=None, hb=min(x[0] for x in touched), ht=max(x[1] for x in touched), keys=[(x[2], x[3]) for x in touched])
                 elif u["on"]:
@@ -614,7 +623,7 @@ def random_vs_oracle(seeds):
         tot["anom"] = tot.get("anom", 0) + r.anom
         check(f"C 乱数 seed {seed}-{j} == オラクル ({setup[0]} {setup[1]} / {setup[2]} {setup[3]} / {setup[4]})", ok and len(r.hist) == len(bars),
               f"counts={cn} trades={len(tr)} | {det}")
-    need = dict(ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, sk6=1, anom=200, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
+    need = dict(ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, sk6=1, badon=3, anom=200, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
     check("C 乱数系列の合計で各機能が使われている (接触・待機開始・期限切れ・Zone 失効で解除・成立・発注・約定・見送り (待機中・保有中・フィルター・データ異常)・TP / SL・"
           "AND 2 根拠以上 / 3 根拠以上の待機・タイミング AND の成立)、約定はすべて発注した足の次の (有効な) 足の始値",
           all(tot.get(k, 0) >= v for k, v in need.items()) and tot["fill_next_open"] == tot["fill"],
@@ -865,8 +874,8 @@ def fixed_suite(src=None):
        rd0.hist[0][1][3:6] == (True, tk(4298), P02) and len(rd0.mkts()) == 1 and len(rd1["lbZeZ"]) == 4 and list(rd1["lbZeStat"]) == [9, 0]
        and not any(h[1][3] or h[1][6] for h in rd1.hist[1:]) and not rd1.mkts() and okd1, f"{rd1.hist} {dd1}")
     rd2 = run(["ZE-4H"], rows_bars(rowsD, zeF, feeds={2: bad_ze, 3: {"zeProto": 20001}}, sig={3: [L("TC")]}))
-    ck("D2 武装した後、接触した足 (足 2) が異常 → 待機を始めない (見送り「データ異常」)。復旧した足 3 の合図でも発注しない",
-       rd2.u(1).nCt == 1 and rd2.u(1).nWait == 0 and rd2.u(1).nSk[6] == 1 and not rd2.mkts(), f"{rd2.hist} {rd2.counts()}")
+    ck("D2 武装した後、到達した足 (足 2) が異常 → 接触中にも待機にもしない (見送り「データ異常」、接触数に数えない)。復旧した足 3 の合図でも発注しない",
+       rd2.u(1).nCt == 0 and rd2.u(1).nWait == 0 and rd2.u(1).nSk[6] == 1 and not rd2.hist[2][1][0] and not rd2.mkts(), f"{rd2.hist} {rd2.counts()}")
     sigD = {3: [L("TC")], 4: [L("TC")]}
     bD = rows_bars(rowsD, zeF, feeds={3: bad_ze, 4: {"zeProto": 20001}}, sig=sigD)
     rd3 = run(["ZE-4H"], bD)
@@ -891,6 +900,46 @@ def fixed_suite(src=None):
     oka, da = orc_ok(ra, bA, ["ZC-D", "ZE-4H"], "AND")
     ck("D7 AND (ZC-D × ZE-4H、共通帯 4298〜4302): 足 0 は武装、ZE が異常になった足 1 からは組合せに異常な根拠を含むので武装・待機・発注しない",
        ra.hist[0][1][3] and not any(h[1][3] or h[1][6] for h in ra.hist[1:]) and not ra.mkts() and oka, f"{ra.hist} {da}")
+    # ---- ZCTS-1c: unusable evidence in contacts (OR: A = ZC-D 4298..4302 normal, B = ZE-4H 0.5 level 4310 -> 4308..4312)
+    zeB = zr.ze(0, 4410.0, 4210.0, -1, 6)
+    fAB = zr.merge(zeB, zcF)
+    selAB = ["ZC-D", "ZE-4H"]
+    rowsH1 = [(4320, 4321, 4315, 4316), (4316, 4317, 4309, 4311), (4311, 4312, 4301, 4305), UP, UP]
+    bH1 = rows_bars(rowsH1, fAB, feeds={1: bad_ze}, sig={4: [L("TC")]}, start=4320.0)
+    rh1 = run(selAB, bH1, "OR")
+    okh1, dh1 = orc_ok(rh1, bH1, selAB, "OR")
+    ck("H1 OR: B (ZE-4H) が異常で旧 Zone が残っている間、B の帯だけへの接触 (足 2) は接触中にならず、正常な A (ZC-D 4302) の武装を妨げない → A への到達で待機・発注",
+       rh1.hist[0][1][3:6] == (True, tk(4308), tk(4312)) and not rh1.hist[2][1][0] and rh1.hist[2][1][3:6] == (True, tk(4298), P02)
+       and rh1.u(1).nWait == 1 and len(rh1.mkts()) == 1 and rh1.mkts()[0][4].startswith("L ZC-D ") and okh1, f"{rh1.hist} {rh1.counts()} {dh1}")
+    rowsH2 = [(4320, 4321, 4311, 4316), (4316, 4317, 4301, 4305), UP, UP]
+    bH2 = rows_bars(rowsH2, fAB, feeds={1: bad_ze}, sig={3: [L("TC")]}, start=4320.0)
+    rh2 = run(selAB, bH2, "OR")
+    okh2, dh2 = orc_ok(rh2, bH2, selAB, "OR")
+    ck("H2 B の帯 (4312) で武装した次の足が B の異常の足で、その足で到達 → 接触中にも待機にもしない (見送り「データ異常」)。A は通常どおり武装 → 到達で待機・発注",
+       rh2.hist[0][1][3:6] == (True, tk(4308), tk(4312)) and not rh2.hist[1][1][0] and rh2.u(1).nSk[6] == 1 and rh2.u(1).nCt == 1 and rh2.u(1).nWait == 1
+       and len(rh2.mkts()) == 1 and rh2.mkts()[0][4].startswith("L ZC-D ") and okh2, f"{rh2.hist} {rh2.counts()} {dh2}")
+    rowsH3 = [(4320, 4321, 4311, 4316), (4316, 4317, 4313, 4314), (4314, 4315, 4313, 4314), (4314, 4315, 4301, 4305), UP, UP]
+    bH3 = rows_bars(rowsH3, fAB, feeds={3: bad_ze}, sig={5: [L("TC")]}, start=4320.0)
+    rh3 = run(selAB, bH3, "OR", ov=dict(ztN=1))
+    okh3, dh3 = orc_ok(rh3, bH3, selAB, "OR")
+    ck("H3 B への正常な接触で接触中 (足 1) → B が異常になった足 3 でその接触中を解除 (「異常による接触解除」1、離脱には数えない) → A を武装し、足 4 の到達で待機・発注",
+       rh3.hist[1][1][0] and rh3.hist[2][1][0] and not rh3.hist[3][1][0] and rh3.hist[3][1][3:6] == (True, tk(4298), P02) and rh3.u(1).nBadOn == 1
+       and rh3.u(1).nWait == 2 and len(rh3.mkts()) == 1 and rh3.mkts()[0][4].startswith("L ZC-D ") and okh3, f"{rh3.hist} {rh3.counts()} {dh3}")
+    rowsH4 = [(4320, 4321, 4311, 4316), (4316, 4317, 4309, 4311), (4311, 4312, 4309, 4311), (4311, 4312, 4309, 4311)]
+    bH4 = rows_bars(rowsH4, fAB, feeds={3: bad_ze, 4: {"zeProto": 20001}}, start=4320.0)
+    rh4 = run(selAB, bH4, "OR", ov=dict(ztN=1))
+    okh4, dh4 = orc_ok(rh4, bH4, selAB, "OR")
+    ck("H4 B の復旧: 異常の足 3 で接触中を解除 → 復旧した足 4 で価格がまだ B の帯 (4308〜4312) にあれば、その足の接触で再び接触中になる "
+       "(武装した帯への到達ではないので待機は始まらない。次の待機は離脱 → 武装 → 到達から)",
+       rh4.hist[2][1][0] and not rh4.hist[3][1][0] and rh4.hist[4][1][0] and not rh4.hist[4][1][3] and rh4.u(1).nWait == 1 and rh4.u(1).nBadOn == 1 and okh4,
+       f"{rh4.hist} {rh4.counts()} {dh4}")
+    bH5 = rows_bars([UP, TOUCH, UP, (4308, 4313, 4307.5, 4312), UP], zr.merge(zeF, zcF), feeds={3: bad_ze})
+    rh5 = run(["ZC-D", "ZE-4H"], bH5, "AND", ov=dict(ztN=1))
+    okh5, dh5 = orc_ok(rh5, bH5, ["ZC-D", "ZE-4H"], "AND")
+    ck("H5 AND (ZC-D × ZE-4H) の接触中に ZE だけが異常 (一部の根拠だけ) → 接触中は解除せず、前の帯 (4298〜4302) のまま離脱 (足 4 で 5 ドル以上) を待つ",
+       rh5.hist[2][1][:3] == (True, tk(4298), P02) and rh5.hist[3][1][:3] == (True, tk(4298), P02) and not rh5.hist[4][1][0] and rh5.u(1).nBadOn == 0
+       and rh5.u(1).nWait == 1 and okh5,
+       f"{rh5.hist} {rh5.counts()} {dh5}")
     zdF = zr.zd(2, 4300.0)
     bZ = rows_bars(rowsD, zdF, feeds={3: {"zdT3": 0.0}, 4: {"zdT3": float(T0 - 3_600_000)}}, sig=sigD)
     rz = run(["ZD-D"], bZ)
@@ -976,8 +1025,13 @@ MUTATIONS = [
     ("ZCTS-1b: 武装でデータ異常の根拠を除かない", "            if no > 0 and not array.get(ztBadG, g)", "            if no > 0"),
     ("ZCTS-1b: AND の武装でデータ異常を見ない", "    else if k > 1 and not f_ztAnyBad(zsG)", "    else if k > 1"),
     ("ZCTS-1b: 発注時のデータ異常を見ない", "bad ? 5 : f_ztAnyBad(u.wg) ? 6 :", "bad ? 5 :"),
-    ("ZCTS-1b: 待機開始時のデータ異常を見ない", "                else if f_ztAnyBad(u.ag)\n                    f_ztSkip(u, 6)\n", ""),
     ("ZCTS-1b: ZD の外部 OFF (状態 8) を異常にしない", "array.set(ztBadG, 9 + k, z1 == 8 or z1 == 9)", "array.set(ztBadG, 9 + k, z1 == 9)"),
+    ("ZCTS-1c C1: 異常な候補への到達でも接触中にする", "            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL) and not f_ztAnyBad(u.ag)",
+     "            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL)"),
+    ("ZCTS-1c C2: OR の接触候補から異常な根拠を除かない", "            if m > 0 and not array.get(ztBadG, g)\n                int j = f_zsLower(ix, l - ix.maxW)",
+     "            if m > 0\n                int j = f_zsLower(ix, l - ix.maxW)"),
+    ("ZCTS-1c C3: 接触の帯の置き直しで異常な候補も使う", "    [cl, ct, bd ? 3 : ma ? 2 : ok and cl <= ct ? 1 : 0]", "    [cl, ct, ma ? 2 : ok and cl <= ct ? 1 : 0]"),
+    ("ZCTS-1c C4: 異常な根拠だけに由来する接触中を解除しない", "        else if allB\n", "        else if false\n"),
 ]
 
 
