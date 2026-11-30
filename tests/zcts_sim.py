@@ -14,6 +14,8 @@ is set from the bar's `sig`); that sub-block is checked against the Lab text byt
      zone dying on the signal bar / holding / filter / start / both directions / re-entry after a departure / direction OFF)
   C. random paths vs an independent oracle written from the spec (brute force over all zone tuples, its own contact / wait / order state,
      its own broker): per-bar unit state (contact, armed band, wait, flags), counters, trades
+  G / D / E. ZCTS-1b: a wait ending on a bar does not start a new one from that bar's contact / data anomalies of ZD / ZE are not used
+     for arming, starting a wait or ordering (old zones kept) / the TE setting stop only for the used 5-minute base with TE selected
   K. causality: a run on the first half == the first half of the full run; fills only at the next bar's open
   X. mutations of the logic that the checks must catch
 
@@ -152,6 +154,7 @@ class Runner:
         env.update(inp)
         env.update(array__new=lambda n=0, v=None: [v] * n, array__insert=_insert, math__ceil=math.ceil, array__copy=lambda a: list(a),
                    array__indexof=lambda arr, v: arr.index(v) if v in arr else -1, array__includes=lambda arr, v: v in arr,
+                   array__fill=lambda arr, v: arr.__setitem__(slice(None), [v] * len(arr)),
                    str__split=lambda s_, sep: s_.split(sep), str__tonumber=zr.tonum, zdProto=10001, math__round_to_mintick=lambda x: round(x / MT) * MT,
                    syminfo__mintick=MT, syminfo__timezone="UTC", hlRun=True, _VARS=set(), _VARIPS=set(), __first__=True,
                    strategy__entry=br.entry, strategy__exit=br.exit, strategy__cancel=br.cancel,
@@ -167,6 +170,7 @@ class Runner:
         self.feeds_all = feeds_all
         self.bi = -1
         self.hist = []
+        self.chk_n = self.chk_bad = self.anom = 0
         self.tm_hist = []
         self.prev = []
 
@@ -202,6 +206,15 @@ class Runner:
         e["__first__"] = False
         self.prev.append(b)
         self.hist.append({u.d: ustate(u) for u in e["ztUs"]})
+        if not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
+            want = [False] * 26     # the precheck (f_ztFeedChk at the start of the bar) == the states the copied register block set on this bar
+            for k in range(4):
+                want[9 + k] = e["lbZdStat"][k] in (8, 9)
+            for k in range(2):
+                want[13 + k] = e["lbZeStat"][k] == 9
+            self.chk_n += 1
+            self.chk_bad += 0 if list(e["ztBadG"]) == want else 1
+            self.anom += sum(want)
         if self.with_timing:
             self.tm_hist.append(list(e["tmNow"]))
         return self
@@ -232,6 +245,48 @@ class Runner:
 qgid, elig = zs.qgid, zs.elig
 
 
+def zd_stat(tt, lo, up, t):
+    if tt is None:
+        return 3
+    if tt == 0:
+        return 8
+    if abs(tt) < 1e11 or abs(tt) >= t or tt != round(tt):
+        return 9
+    if tt < 0:
+        return 2
+    if lo is None or up is None or up <= lo:
+        return 9
+    return 1
+
+
+def ze_bad(bar, k, tc):
+    """True = state 9 (protocol / state / id / time / wave values not plausible) of the ZE timeframe k (0 4H / 1 D)"""
+    x = "4" if k == 0 else "D"
+    fo, fe, fd, fi, fs, ft = (bar.get(f"ze{x}{c}") for c in "OEDIST")
+    if bar.get("zeProto") != 20001:
+        return True
+    if fs is None or fi is None or ft is None or fd is None:
+        return True
+    if fs != round(fs) or not 0 <= fs <= 3 or fi != round(fi) or fi < 0:
+        return True
+    if abs(ft) < 1e11 or ft > tc or ft != round(ft):
+        return True
+    if fs == 3:
+        return fo is None or fe is None or fo == fe or fd not in (1, -1)
+    return fo is not None or fe is not None or fd != 0
+
+
+def bad_gids(bar, G, t, tc):
+    out = set()
+    for k in range(4):
+        if 9 + k in G and zd_stat(bar.get(f"zdT{k + 1}"), bar.get(f"zdL{k + 1}"), bar.get(f"zdU{k + 1}"), t) in (8, 9):
+            out.add(9 + k)
+    for k in range(2):
+        if 13 + k in G and ze_bad(bar, k, tc):
+            out.add(13 + k)
+    return out
+
+
 def oracle(bars, prm, snaps, zones, comb, tims, tim):
     br = MBroker()
     half, warm1 = prm["zHalf"], prm["zbWarm1"]
@@ -241,7 +296,8 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
     use_ma = (3 in G, 4 in G)
     dirs = ([1] if prm["ztUseL"] else []) + ([-1] if prm["ztUseS"] else []) if G else []
     U = {d: dict(on=False, hb=None, ht=None, outT=None, keys=[], arm=None, w=None,
-                 n=dict(ct=0, wait=0, exp=0, rel=0, sat=0, ord=0, fill=0), sk=[0] * 6) for d in dirs}
+                 n=dict(ct=0, wait=0, exp=0, rel=0, sat=0, ord=0, fill=0), sk=[0] * 7) for d in dirs}
+    badG = set()
     ma = [None, None]
     ma1n = 0
     zprev = []
@@ -276,6 +332,9 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
     def skip(u, r):
         u["sk"][r] += 1
 
+    def anybad(gs):
+        return any(g in badG for g in gs)
+
     for k, bar in enumerate(bars):
         o, h, l, c = bar["o"], bar["h"], bar["l"], bar["c"]
         bad = o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)
@@ -286,6 +345,10 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
         for tr in br.trades_all():
             if tr["bar"] == k:
                 U[tr["d"]]["n"]["fill"] += 1
+        # evidence IDs unusable on this bar (data anomaly of the selected ZD / ZE timeframes; from the spec, independent of the strategy)
+        if not bad:
+            badG = bad_gids(bar, G, t, tc)
+        w0 = {d: U[d]["w"] is not None for d in dirs}
         # (2) waits
         sig = bar.get("sig") or set()
         sats = []
@@ -312,6 +375,8 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
                 skip(u, 2)
             elif bad:
                 skip(u, 5)
+            elif anybad(g for _, g in u["w"]["zs"]):
+                skip(u, 6)
             elif not live:
                 skip(u, 4)
             elif br.trade is not None:
@@ -335,8 +400,10 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
                 a = u["arm"]
                 u["n"]["ct"] += 1
                 u.update(on=True, outT=None, hb=a[0], ht=a[1], keys=[(a[2], a[3])])
-                if u["w"] is not None:
+                if u["w"] is not None or w0[d]:
                     skip(u, 0)
+                elif anybad(a[3]):
+                    skip(u, 6)
                 else:
                     u["w"] = dict(bar=k, band=(a[0], a[1]), zs=list(zip(a[2], a[3])), f=set())
                     u["n"]["wait"] += 1
@@ -400,7 +467,7 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
             if not bad and not u["on"]:
                 def side_ok(z, g):
                     return not (15 <= g <= 18) or (cT > z["tt"] if d == 1 else cT < z["tb"])
-                cs = tuples(zc_, d, side_ok)
+                cs = [x for x in tuples(zc_, d, side_ok) if not anybad(x[3])]
                 if d == 1:
                     cs = [x for x in cs if x[1] < cT]
                     best = max(cs, key=lambda x: (x[1], x[0], tuple(-i for i in x[2]))) if cs else None
@@ -479,8 +546,24 @@ def random_setup(seed, j=0):
 SNAP_CACHE = {}
 
 
+def add_anom(bars, seed):
+    """data anomalies (ZCTS-1b): runs of bars with a ZD timeframe's time = 0 (state 8 = external OFF; the old POC is kept) and with a wrong
+    ZE protocol (state 9; the old Fibonacci zones are kept)"""
+    rnd = random.Random(seed * 29 + 11)
+    n = len(bars)
+    for _ in range(6):
+        a, ln, k = rnd.randrange(n), rnd.randint(10, 80), rnd.randint(1, 4)
+        for b in bars[a:a + ln]:
+            b[f"zdT{k}"] = 0.0
+    for _ in range(4):
+        a, ln = rnd.randrange(n), rnd.randint(10, 80)
+        for b in bars[a:a + ln]:
+            b["zeProto"] = 0
+    return bars
+
+
 def random_case(seed, src=None, n5=2000, j=0):
-    bars = add_sig(zs.zcs_bars(seed, n5), seed)
+    bars = add_anom(add_sig(zs.zcs_bars(seed, n5), seed), seed)
     zones, comb, tims, tim, ov = random_setup(seed, j)
     r = Runner(zones, comb, tims, tim, ov, src=src).run(bars)
     key = (seed, n5, tuple(sorted(r.need.items())), r.inp["zHalf"], r.inp["zcMax"], r.inp["zbWarm1"])
@@ -526,13 +609,19 @@ def random_vs_oracle(seeds):
             tot["and3_wait"] = tot.get("and3_wait", 0) + sum(c["wait"] for c in cn.values())
         if setup[3] == "AND" and len(setup[2]) >= 2:
             tot["timand_sat"] = tot.get("timand_sat", 0) + sum(c["sat"] for c in cn.values())
+        tot["chk_n"] = tot.get("chk_n", 0) + r.chk_n
+        tot["chk_bad"] = tot.get("chk_bad", 0) + r.chk_bad
+        tot["anom"] = tot.get("anom", 0) + r.anom
         check(f"C 乱数 seed {seed}-{j} == オラクル ({setup[0]} {setup[1]} / {setup[2]} {setup[3]} / {setup[4]})", ok and len(r.hist) == len(bars),
               f"counts={cn} trades={len(tr)} | {det}")
-    need = dict(ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
-    check("C 乱数系列の合計で各機能が使われている (接触・待機開始・期限切れ・Zone 失効で解除・成立・発注・約定・見送り (待機中・保有中)・TP / SL・"
+    need = dict(ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, sk6=1, anom=200, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
+    check("C 乱数系列の合計で各機能が使われている (接触・待機開始・期限切れ・Zone 失効で解除・成立・発注・約定・見送り (待機中・保有中・フィルター・データ異常)・TP / SL・"
           "AND 2 根拠以上 / 3 根拠以上の待機・タイミング AND の成立)、約定はすべて発注した足の次の (有効な) 足の始値",
           all(tot.get(k, 0) >= v for k, v in need.items()) and tot["fill_next_open"] == tot["fill"],
           str({k: (tot.get(k, 0), v) for k, v in need.items() if tot.get(k, 0) < v}) + " " + str(tot))
+    check("C データ異常の判定 (足の処理の最初の f_ztFeedChk) は、写しの登録ブロックがその足で決める ZD / ZE の状態 (zdBad = 8 / 9・zeBad = 9) と毎足一致 "
+          "(乱数系列に ZD の時刻 0・ZE の protocol 不正の区間を入れて確認)",
+          tot["chk_bad"] == 0 and tot["anom"] >= 200 and tot["chk_n"] > 10000, str(tot))
     COVER.update(tot)
 
 
@@ -751,7 +840,82 @@ def fixed_suite(src=None):
     ok, det = orc_ok(r, b22, ["ZC-D", "ZC-W"], "OR")
     ck("F22 接触の帯 = 触れた候補帯の範囲 (ZCS): 2 つの帯 (4304〜4308・4298〜4302) に触れた後は 4298〜4308。下端の 0.2 ドル外側では離脱しない (5 ドル未満)",
        r.hist[3][1][:3] == (True, tk(4298), tk(4308)) and r.hist[4][1][0] and r.hist[5][1][0] and ok, f"{r.hist} {det}")
+    # ---- ZCTS-1b (1): a wait that ends on a bar does not let that bar's contact start a new one
+    rowsG = [UP, TOUCH, (4308, 4313, 4307.5, 4312), (4312, 4313, 4308, 4312), (4312, 4313, 4301.0, 4306), UP, UP, UP]
+    rg1 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztN=3))
+    rg2 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={5: [L("TC")], 6: [L("TC")]}), ov=dict(ztN=3))
+    rg3 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztN=2))
+    okg1, dg1 = orc_ok(rg1, rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ["ZC-D"])
+    okg3, dg3 = orc_ok(rg3, rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ["ZC-D"])
+    ck("G1 N 本目 (足 5) の期限切れと追加接触が同じ足: 待機を始め直さない (見送り「待機中の接触」)。次の足の合図でも発注しない。オラクルと一致",
+       rg1.u(1).nCt == 2 and rg1.u(1).nWait == 1 and rg1.u(1).nExp == 1 and rg1.u(1).nSk[0] == 1 and not rg1.hist[5][1][6] and rg1.hist[5][1][0]
+       and not rg1.mkts() and okg1, f"{rg1.hist} {rg1.counts()} {dg1}")
+    ck("G2 条件成立 (足 5 で発注) と追加接触が同じ足: 別の待機を作らない (発注 1 回・待機開始 1 回・見送り「待機中の接触」1)",
+       rg2.u(1).nOrd == 1 and rg2.u(1).nWait == 1 and rg2.u(1).nSk[0] == 1 and len(rg2.mkts()) == 1 and not rg2.hist[5][1][6], f"{rg2.hist} {rg2.counts()}")
+    ck("G3 足の開始時点で待機していなければ (N = 2 で足 4 に期限切れ済み)、離脱後の新しい接触 (足 5) から通常どおり待機し、合図で発注",
+       rg3.u(1).nWait == 2 and rg3.hist[5][1][6:8] == (True, 5) and len(rg3.mkts()) == 1 and okg3, f"{rg3.hist} {rg3.counts()} {dg3}")
+    # ---- ZCTS-1b (2): data anomalies (ZE 4H wave 4400 -> 4200: 0.5 level 4300 -> zone 4298..4302; ZD-D POC 4300 -> 4298..4302)
+    zeF = zr.ze(0, 4400.0, 4200.0, -1, 5)
+    rowsD = [UP, TOUCH, UP, UP, UP]
+    bad_ze = {"zeProto": 0}
+    rd0 = run(["ZE-4H"], rows_bars(rowsD, zeF, sig={3: [L("TC")]}))
+    rd1 = run(["ZE-4H"], rows_bars(rowsD, zeF, feeds={1: bad_ze}, sig={3: [L("TC")]}))
+    okd1, dd1 = orc_ok(rd1, rows_bars(rowsD, zeF, feeds={1: bad_ze}, sig={3: [L("TC")]}), ["ZE-4H"])
+    ck("D1 有効なフィボの取得後に接続異常 (protocol 不正 = 状態 9) → 旧 Zone (4 本) は保持するが、その足から武装・待機・発注に使わない (正常なら 4302 を武装して発注)",
+       rd0.hist[0][1][3:6] == (True, tk(4298), P02) and len(rd0.mkts()) == 1 and len(rd1["lbZeZ"]) == 4 and list(rd1["lbZeStat"]) == [9, 0]
+       and not any(h[1][3] or h[1][6] for h in rd1.hist[1:]) and not rd1.mkts() and okd1, f"{rd1.hist} {dd1}")
+    rd2 = run(["ZE-4H"], rows_bars(rowsD, zeF, feeds={2: bad_ze, 3: {"zeProto": 20001}}, sig={3: [L("TC")]}))
+    ck("D2 武装した後、接触した足 (足 2) が異常 → 待機を始めない (見送り「データ異常」)。復旧した足 3 の合図でも発注しない",
+       rd2.u(1).nCt == 1 and rd2.u(1).nWait == 0 and rd2.u(1).nSk[6] == 1 and not rd2.mkts(), f"{rd2.hist} {rd2.counts()}")
+    sigD = {3: [L("TC")], 4: [L("TC")]}
+    bD = rows_bars(rowsD, zeF, feeds={3: bad_ze, 4: {"zeProto": 20001}}, sig=sigD)
+    rd3 = run(["ZE-4H"], bD)
+    okd3, dd3 = orc_ok(rd3, bD, ["ZE-4H"])
+    ck("D3 待機中、異常になった足 (足 3) でタイミングが完成 → 発注せず待機を終了 (見送り「データ異常」)。復旧後 (足 4) の合図で遅れて発注しない。オラクルと一致",
+       rd3.u(1).nWait == 1 and rd3.u(1).nSat == 1 and rd3.u(1).nSk[6] == 1 and not rd3.mkts() and not rd3.hist[3][1][6] and okd3, f"{rd3.hist} {rd3.counts()} {dd3}")
+    zcF = zr.zc(2, 1, 4300.0)
+    noise = zr.merge(zeF, zr.zd(2, 4300.0), {"zeProto": 0, "zdT3": 0.0})
+    rn0 = run(["ZC-D"], rows_bars(rowsD, zcF, sig={3: [L("TC")]}))
+    rn1 = run(["ZC-D"], rows_bars(rowsD, zr.merge(zcF, noise), sig={3: [L("TC")]}), feeds_all=True)
+    ck("D4 選択外の根拠 (ZE-4H・ZD-D) の異常は結果に影響しない (ZC-D だけを選ぶと、異常な取得値を全部与えても同じ)",
+       rn0.hist == rn1.hist and rn0.trades() == rn1.trades() and len(rn0.mkts()) == 1 and not any(rn1["ztBadG"]), f"{rn0.hist} {rn1.hist}")
+    zcLow = zr.zc(2, 1, 4290.0)
+    bO = rows_bars([UP, (4308, 4309, 4291.5, 4295), UP, UP], zr.merge(zeF, zcLow, bad_ze), sig={3: [L("TC")]})
+    ro = run(["ZC-D", "ZE-4H"], bO, "OR")
+    oko, do_ = orc_ok(ro, bO, ["ZC-D", "ZE-4H"], "OR")
+    ck("D5 OR (ZE-4H × ZC-D): ZE が異常の間は ZE の帯 (4302) を除いて正常な ZC-D の帯 (4288〜4292) を武装し、接触・待機・発注は通常どおり",
+       ro.hist[0][1][3:6] == (True, tk(4288), tk(4292)) and ro.u(1).nWait == 1 and len(ro.mkts()) == 1 and ro.mkts()[0][4].startswith("L ZC-D ") and oko,
+       f"{ro.hist} {ro.mkts()} {do_}")
+    bA = rows_bars(rowsD, zr.merge(zeF, zcF), feeds={1: bad_ze}, sig={3: [L("TC")]})
+    ra = run(["ZC-D", "ZE-4H"], bA, "AND")
+    oka, da = orc_ok(ra, bA, ["ZC-D", "ZE-4H"], "AND")
+    ck("D7 AND (ZC-D × ZE-4H、共通帯 4298〜4302): 足 0 は武装、ZE が異常になった足 1 からは組合せに異常な根拠を含むので武装・待機・発注しない",
+       ra.hist[0][1][3] and not any(h[1][3] or h[1][6] for h in ra.hist[1:]) and not ra.mkts() and oka, f"{ra.hist} {da}")
+    zdF = zr.zd(2, 4300.0)
+    bZ = rows_bars(rowsD, zdF, feeds={3: {"zdT3": 0.0}, 4: {"zdT3": float(T0 - 3_600_000)}}, sig=sigD)
+    rz = run(["ZD-D"], bZ)
+    okz, dz = orc_ok(rz, bZ, ["ZD-D"])
+    ck("D6 ZD-D (POC 4298〜4302) の待機中に、その時間足が外部 OFF (状態 8 = zdBad) の足でタイミング完成 → 発注せず終了、復旧後も遅れて発注しない (旧 POC は保持)",
+       rz.u(1).nWait == 1 and rz.u(1).nSk[6] == 1 and not rz.mkts() and okz and any(z for z in [rz["lbPocCur"][2]] if z is not None and not z.dead),
+       f"{rz.hist} {rz.counts()} {dz}")
     return res
+
+
+def settings_cases():
+    """ZCTS-1b (3): the TE setting stop only when TE is selected (5-minute base); the unused 15-minute base never stops the script"""
+    bars = rows_bars([UP, TOUCH, UP], BASE, sig={3: [("TC", 1)]})
+
+    def stops(ov, tims):
+        try:
+            Runner(["ZC-D"], "OR", tims, "OR", ov).run(bars)
+            return False
+        except ap.PineScriptStopped:
+            return True
+    bad5 = dict(teMxUse5=True, teMx5=3.0, teD5=5.0)
+    bad15 = dict(teMxUse15=True, teMx15=3.0, teD15=9.0)
+    check("E TE (DT/DB) を選ばなければ 5分基準の矛盾設定 (最大 3 < 最低 5) でも停止しない / 未使用の 15分基準の矛盾設定では TE を選んでも停止しない / "
+          "TE を選んだときの 5分基準の矛盾は runtime.error で停止",
+          not stops(bad5, ("TC",)) and not stops(bad15, ("TC", "TE")) and not stops(bad15, ("TC",)) and stops(bad5, ("TE",)) and stops(bad5, ("TC", "TE")))
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -790,7 +954,7 @@ MUTATIONS = [
      "                            array.set(u.wf, t, true)\n"),
     ("期限を N + 1 本目にする", "else if bar_index - u.wBar >= ztN", "else if bar_index - u.wBar > ztN"),
     ("期限切れで成立済みを消さない", "        array.set(u.wf, t, false)\n", "        array.set(u.wf, t, array.get(u.wf, t))\n"),
-    ("待機中の接触で待機を作り直す (延長)", "                if u.w\n                    f_ztSkip(u, 0)\n                else\n", "                if false\n                    f_ztSkip(u, 0)\n                else\n"),
+    ("待機中の接触で待機を作り直す (延長)", "                if u.w or array.get(w0, i)\n                    f_ztSkip(u, 0)\n", "                if false\n                    f_ztSkip(u, 0)\n"),
     ("タイミング AND を OR にする", "    ztAndT ? sel and all : any", "    any"),
     ("逆方向の合図も受け付ける", "int sd = u.d == 1 ? 0 : 1", "int sd = 0"),
     ("両方向同時でも発注する", "int r = nSat > 1 ? 2 :", "int r = nSat > 9 ? 2 :"),
@@ -808,6 +972,12 @@ MUTATIONS = [
     ("AND 探索の打ち切りを強くしすぎる (最良と同じ上端の枝も切る)", "(not fnd or qT >= u.cT)", "(not fnd or qT > u.cT)"),
     ("OR の打ち切りで索引の幅の最大を使わない", "if fnd and (u.d == 1 ? z.tb + ix.maxW < u.cT : z.tb > u.cL)", "if fnd and (u.d == 1 ? z.tb < u.cT : z.tb > u.cL)"),
     ("接触の帯を触れた候補の範囲でなく最初の候補だけにする", "            hb2 := t == 0 ? cl : math.min(hb2, cl)\n", "            hb2 := t == 0 ? cl : hb2\n"),
+    ("ZCTS-1b: 足の開始時点の待機を見ない (同じ足の待機終了の後に新しい待機を始める)", "                if u.w or array.get(w0, i)\n", "                if u.w\n"),
+    ("ZCTS-1b: 武装でデータ異常の根拠を除かない", "            if no > 0 and not array.get(ztBadG, g)", "            if no > 0"),
+    ("ZCTS-1b: AND の武装でデータ異常を見ない", "    else if k > 1 and not f_ztAnyBad(zsG)", "    else if k > 1"),
+    ("ZCTS-1b: 発注時のデータ異常を見ない", "bad ? 5 : f_ztAnyBad(u.wg) ? 6 :", "bad ? 5 :"),
+    ("ZCTS-1b: 待機開始時のデータ異常を見ない", "                else if f_ztAnyBad(u.ag)\n                    f_ztSkip(u, 6)\n", ""),
+    ("ZCTS-1b: ZD の外部 OFF (状態 8) を異常にしない", "array.set(ztBadG, 9 + k, z1 == 8 or z1 == 9)", "array.set(ztBadG, 9 + k, z1 == 9)"),
 ]
 
 
@@ -877,7 +1047,6 @@ LAB_COPIES = [
     ("TA の 5分足の確定済みの値 (labC1 / labO1 / labH2 / labL2)", "float labC1 = close[1]", "float labL2 = low[2]", None),
     ("TC の状態・設定 (tcS / tcCfg。lt → ltb)", "var lt.TcState tcS = lt.tcNew()", "tcxB1B0, tcxB1B1, tcxB1B2, tcxB1B3, tcxB2S0", "ltb"),
     ("TD の設定の表示文字列 tdSetTxt", "// TD で使った設定 (検証表示用)", '(tdHfRev15 ? " 15分" : "")', None),
-    ("TE の設定矛盾の停止", "if teMxUse5 and teMx5 < teD5", 'runtime.error("ZCL TE: 15分基準の最大離れ幅', None),
     ("型 LbTev / LbDtW / LbDt", "// タイミング 1 個 (成立足 = 0 本目)", "    int   raEnd               // 取り消した反転待ちの元の期限", None),
     ("型 LbFvg", "// TA: 監視中の 5分足 FVG (ACC-5A AcFvg と同じ)", "    float hi", None),
     ("タイミングの状態 (lbTevs〜lbFvDn)", "var array<LbTev>  lbTevs  = array.new<LbTev>()", "var LbFvg lbFvDn = na", None),
@@ -916,9 +1085,16 @@ def static():
         x = blk(s, (ltb(a) if op else a) if op != "ind4" else "    " + a.replace("\n", "\n    "), b)
         check("S 写し (ZoneComboLabXAU と byte 一致" + ("、字下げ +4" if op == "ind4" else "、lt → ltb" if op else "") + "): " + name, x == y and len(y) > 30,
               f"{len(x)} {len(y)}")
+    # ZCTS-1b: the TE setting stop = Lab's 5-minute stop gated by cTE; the 15-minute stop is not copied (intended difference, fixed here)
+    lab_stop = blk(lab, "if teMxUse5 and teMx5 < teD5", 'runtime.error("ZCL TE: 15分基準の最大離れ幅').split("\n")
+    my_stop = blk(s, "if cTE and teMxUse5 and teMx5 < teD5", 'runtime.error("ZCL TE: 5分基準の最大離れ幅').split("\n")
+    check("S TE の設定矛盾の停止 (意図した差分): Lab の 5分基準の 2 行の if に「cTE and」を付けただけ (メッセージは同じ)。15分基準の停止は写さない "
+          "(15分基準は登録も取得もしないため)",
+          lab_stop[0] == "if teMxUse5 and teMx5 < teD5" and my_stop == ["if cTE and teMxUse5 and teMx5 < teD5", lab_stop[1]]
+          and "teMx15 < teD15" not in code and len(lab_stop) == 4, str(my_stop))
     # the timing block = exactly the Lab copies + the gates + the tcStep call + the tmNow extraction
     tb = between(s, TB, TE_)
-    pieces = [ind4(ltb(blk(lab, a, b))) for _, a, b, op in LAB_COPIES[11:15]] + [blk(lab, *LAB_COPIES[15][1:3])]
+    pieces = [ind4(ltb(blk(lab, a, b))) for _, a, b, op in LAB_COPIES[10:14]] + [blk(lab, *LAB_COPIES[14][1:3])]
     rest = tb
     for p_ in pieces:
         rest = rest.replace(p_, "@", 1)
@@ -995,8 +1171,8 @@ def static():
     try:
         stt = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
         lines_ = [x for x in stt.split("\n") if x.strip() and "__pycache__" not in x]
-        other = [x for x in lines_ if not (x.startswith("?? ") and x[3:] in mine)]
-        check("S git status: 追加はこのストラテジーの新規 3 ファイルだけ (既存ファイルは 1 バイトも変更なし)", not other, str(lines_))
+        other = [x for x in lines_ if not (x[:2] in ("??", " M", "M ", "MM", "A ") and x[3:] in mine)]
+        check("S git status: 追加・変更はこのストラテジーの 3 ファイルだけ (ZCS・ZCR・ZoneComboLab ほか既存ファイルは 1 バイトも変更なし)", not other, str(lines_))
     except Exception as ex:        # noqa: BLE001
         check("S git status", False, repr(ex))
 
@@ -1007,6 +1183,7 @@ def main():
     timing_smoke()
     for name, ok, det in fixed_suite():
         check(name, ok, det)
+    settings_cases()
     random_vs_oracle(seeds)
     causality()
     mutations()
