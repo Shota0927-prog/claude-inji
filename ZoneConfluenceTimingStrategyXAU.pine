@@ -1,0 +1,2860 @@
+//@version=6
+// ZCTS-1: XAUUSD Zone 接触 → エントリータイミング待ち の売買検証ストラテジー (設定 1 セットの成績を TradingView 標準のストラテジーレポートで見る)
+//
+//  PINE_NOT_VERIFIED: TradingView 上のコンパイル・動的リクエスト (if の中の request.*)・request.security_lower_tf・ライブラリ呼び出し・
+//          約定・コンパイル容量はこの環境では未検証。tests/zcts_sim.py は下の「ZCTS Logic」区間そのものを Python に機械変換し、
+//          TradingView の既定の約定の仮定を模した簡単な約定モデルの上で実行した検証で、request.* / input.source / タイミングの合図は合成データで与えている。
+//  仕様書: ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md。要点だけ:
+//  Zone: ZoneConfluenceStrategyXAU (ZCS-1。= ZCR-9 の Zone 部分) の写し。26 根拠 ID をそれぞれチェックで選び (初期は全 OFF = 何もしない)、
+//    AND (選んだ全根拠の有効 Zone 1 つずつの帯そのものの共通区間) / OR (選んだどれかの有効 Zone の帯)。選択外の根拠は関与しない。
+//    選んだ根拠に必要な種類・時間足だけ request と計算をする (ZCS と同じ仕組み)。
+//  接触 (待機の起点): ZCS の「確定足 k の終わりに武装 → 足 k+1 で到達」を選択全体 × 方向に一般化。LONG = 終値より下で上端が最も高い候補帯、
+//    SHORT = 終値より上で下端が最も低い候補帯を武装し、次の足の安値 <= 上端 / 高値 >= 下端で接触 (1 足・1 方向で最大 1 件)。
+//    接触中 → 離脱 (5 ドル / 30 分) は ZCS の規則のまま (離脱するまで新しい接触にならない)。
+//  タイミング: ZoneComboLabXAU (LAB-28) の TA FVG 吸収 / TC サッツバンド転換 / TE ダブルトップ・ボトム / TD ストキャスMTF の写し
+//    (TC / TD の計算は LabTimingXAU ライブラリ)。各タイミングの「その確定 5分足で新しく成立した合図」(Lab の e.eBar == bar_index) だけを使う。
+//    特殊波形はリポジトリに該当する実装が無いため未実装 (入力なし)。
+//  待機: 接触足 = 0 本目 (その足の合図は使わない)。1〜N 本目 (初期 6) の確定時点で同じ方向の合図を受け付け、タイミングごとに成立済みを記憶。
+//    OR = どれか 1 つ / AND = 選んだ全部が (別々の足でもよい) 揃った足で成立。N 本目で揃わなければ期限切れ (記憶は全リセット)。
+//    待機中の別の接触は待機を延長も置換もしない。起点の Zone が失効・根拠 ID の変化 (FVG → iFVG など) で待機を解除 (その足の合図を先に処理)。
+//  発注: 成立した確定 5分足の終わりに成行 (process_orders_on_close = false → 次の足の始値で約定)。1 待機 1 発注、同時保有 1、反転なし。
+//    保有中・LONG と SHORT が同じ足で成立・上位足フィルター不許可・発注開始前 / 助走中は見送り (その待機は終了)。
+//  SL / TP: 実際の約定価格から ± X (5 / 10 / 15 ドル。strategy.exit の profit / loss をティック数で指定)。
+strategy("ZoneConfluenceTimingStrategyXAU", shorttitle = "ZCTS-XAU", overlay = true,
+     pyramiding                      = 0,
+     initial_capital                 = 10000,
+     default_qty_type                = strategy.fixed,
+     default_qty_value               = 1,
+     commission_type                 = strategy.commission.cash_per_contract,
+     commission_value                = 0,
+     slippage                        = 0,
+     process_orders_on_close         = false,
+     calc_on_every_tick              = false,
+     calc_on_order_fills             = false,
+     margin_long                     = 0,
+     margin_short                    = 0,
+     max_bars_back                   = 1100,
+     dynamic_requests                = true)
+// dynamic_requests = true: 選んだ Zone の種類・時間足と、選んだタイミングの request だけを if の中で呼ぶため (Pine v6 の動的リクエスト)
+
+// TC / TD / 上位足サッツバンドの計算ライブラリ (ZoneComboLabXAU・ZCS と同じ。公開したユーザー名・版に合わせて書き換える)
+import sekine3310/LabTimingXAU/2 as ltb     // 別名 ltb: ZCR / Lab から写した登録ブロックのローカル変数 lt と同名にしない
+
+// ---- 入力: 売買 ------------------------------------------------------------------------------------------------
+var string G_TR = "00 · 売買 (待機本数・方向・SL / TP・再エントリー・発注期間)"
+ztN = input.int(6, "接触後の待機本数 N (5分足)", minval = 1, group = G_TR,
+     tooltip = "接触した確定 5分足 = 0 本目 (待機の開始だけに使い、その足の合図は使わない)。次の 5分足を 1 本目として N 本目の確定まで合図を受け付ける。\n" +
+     "N 本目で条件が揃えば有効、揃わなければ待機終了 (成立済みの記憶は全部消す)。待機中の追加接触で延長しない。初期 6 本 = 30 分。")
+ztUseL = input.bool(true, "LONG を有効", group = G_TR, inline = "dir")
+ztUseS = input.bool(true, "SHORT を有効", group = G_TR, inline = "dir",
+     tooltip = "OFF の方向は武装・接触・待機・発注をしない。")
+zsX = input.int(15, "SL / TP の値幅 X ($)", options = [5, 10, 15], group = G_TR,
+     tooltip = "実際の約定価格 (次の足の始値。ギャップでもその価格) から TP = 反発方向へ X、SL = 逆行方向へ X (strategy.exit の profit / loss をティック数で指定)。約定後は固定。")
+zcDepW = input.float(5.0, "離脱幅 ($)", minval = 0.01, step = 0.5, group = G_TR,
+     tooltip = "方向ごとの接触中の解除 (ZCS と同じ規則): 確定 5分足が接触の帯の完全に外側で、帯の端からの距離がこの値以上。接触中は新しい接触 (待機の開始) にならない。\n" +
+     "待機の期限とは別の管理 (離脱しても待機は続き、待機が終わっても離脱するまで新しい接触にならない)。")
+zcDepMin = input.int(30, "離脱時間 (分)", minval = 1, group = G_TR,
+     tooltip = "接触中の解除: 完全に外側の状態が、最初の外側の足の開始から今の足の確定までこの分数以上続いた (実際の経過時間)。")
+zcStart = input.time(timestamp("01 Jan 2020 00:00 +0000"), "発注開始日時 (判断足の確定時刻)", group = G_TR,
+     tooltip = "条件が成立した確定 5分足の time_close がこの日時より前なら発注しない (見送り理由「発注開始前・助走」)。")
+zcWarm = input.int(6000, "先頭から発注しない助走本数 (0 = 無効)", minval = 0, group = G_TR,
+     tooltip = "読み込んだ確定 5分足の先頭からこの本数の間は発注しない (EMA 3000 の初期誤差と、上位足由来の Zone がまだ揃っていない区間を外す)。\n" +
+     "その間も Zone・接触・待機・タイミングの更新は通常どおり行う。")
+
+var string G_FB = "01 · 上位足サッツバンド フィルター"
+fbUse  = input.bool(false, "上位足の帯色で方向を制限する", group = G_FB,
+     tooltip = "選んだ足の確定済みのサッツバンド (ZoneComboLabXAU の 04a と同じ計算・同じ取得): 赤 → SHORT のみ / 青 → LONG のみ。\n" +
+     "許可するのは Zone エントリーの可否だけ (帯色だけでは発注しない)。帯が取得できない間は発注しない (フラットとして扱わない)。OFF なら取得しない。")
+fbTf   = input.string("4H", "参照足", options = ["日足", "4H", "1H"], group = G_FB)
+fbFlat = input.string("見送り", "フラットのとき", options = ["見送り", "両方向を許可"], group = G_FB)
+
+// ---- 入力: Zone 条件 (ZCR-9 / ZCS の 26 根拠 ID。変数名 zsN00..zsN25 = ZCS の「根拠 ID g が必要」と同じ名前) ----
+var string G_ZS = "02 · Zone 条件 (26 根拠。初期は全 OFF = 何もしない)"
+zsComb = input.string("OR", "Zone の組合せ", options = ["AND", "OR"], group = G_ZS,
+     tooltip = "AND: 選んだ根拠すべての有効 Zone (各根拠から 1 つずつ) の帯そのものに共通する価格帯があり、その共通帯への接触が起点 (別々の時刻の接触を足し合わせない)。\n" +
+     "OR: 選んだどれかの根拠の有効 Zone 1 つの帯への接触が起点 (同じ接触で複数の Zone に触れても 1 件)。\n" +
+     "選んでいない根拠の Zone は条件・帯に関与しない (重なっていても狭めない・除外しない)。1 つだけ選んだ場合は AND / OR とも同じ。")
+zsN00 = input.bool(false, "ZA-1H", group = G_ZS, inline = "za")
+zsN01 = input.bool(false, "ZA-4H", group = G_ZS, inline = "za")
+zsN02 = input.bool(false, "ZA-D", group = G_ZS, inline = "za")
+zsN03 = input.bool(false, "ZB-1m", group = G_ZS, inline = "zb")
+zsN04 = input.bool(false, "ZB-5m", group = G_ZS, inline = "zb")
+zsN05 = input.bool(false, "ZC-1H", group = G_ZS, inline = "zc")
+zsN06 = input.bool(false, "ZC-4H", group = G_ZS, inline = "zc")
+zsN07 = input.bool(false, "ZC-D", group = G_ZS, inline = "zc")
+zsN08 = input.bool(false, "ZC-W", group = G_ZS, inline = "zc")
+zsN09 = input.bool(false, "ZD-1H", group = G_ZS, inline = "zd")
+zsN10 = input.bool(false, "ZD-4H", group = G_ZS, inline = "zd")
+zsN11 = input.bool(false, "ZD-D", group = G_ZS, inline = "zd")
+zsN12 = input.bool(false, "ZD-W", group = G_ZS, inline = "zd")
+zsN13 = input.bool(false, "ZE-4H", group = G_ZS, inline = "ze")
+zsN14 = input.bool(false, "ZE-D", group = G_ZS, inline = "ze")
+zsN15 = input.bool(false, "ZF-FVG-1H", group = G_ZS, inline = "zf")
+zsN16 = input.bool(false, "ZF-FVG-4H", group = G_ZS, inline = "zf")
+zsN17 = input.bool(false, "ZF-FVG-D", group = G_ZS, inline = "zf")
+zsN18 = input.bool(false, "ZF-FVG-W", group = G_ZS, inline = "zf")
+zsN19 = input.bool(false, "ZG-1H", group = G_ZS, inline = "zg")
+zsN20 = input.bool(false, "ZG-4H", group = G_ZS, inline = "zg")
+zsN21 = input.bool(false, "ZG-D", group = G_ZS, inline = "zg")
+zsN22 = input.bool(false, "ZF-iFVG-1H", group = G_ZS, inline = "zi")
+zsN23 = input.bool(false, "ZF-iFVG-4H", group = G_ZS, inline = "zi")
+zsN24 = input.bool(false, "ZF-iFVG-D", group = G_ZS, inline = "zi")
+zsN25 = input.bool(false, "ZF-iFVG-W", group = G_ZS, inline = "zi",
+     tooltip = "通常 FVG (ZF-FVG-*) は ZCS と同じく上昇 FVG = LONG だけ・下降 FVG = SHORT だけ、さらに武装時は終値がその FVG の外 (LONG は上端より上 / SHORT は下端より下)。" +
+     "iFVG は向きの条件なし。ZE を選んだときは LongFibWave の 13 系列を「Z02e」で接続する。")
+
+// ---- 入力: タイミング条件 (変数名・初期値は ZoneComboLabXAU の 04 と同じ。詳細設定は 03a〜03e = Lab の写し) ----
+var string G_TS = "03 · タイミング条件 (接触後の待機中に成立した合図)"
+cTA = input.bool(false, "FVG 吸収 (TA)", group = G_TS, inline = "ts1")
+cTC = input.bool(true, "サッツバンド (TC)", group = G_TS, inline = "ts1")
+cTE = input.bool(true, "ダブルトップ / ボトム (TE)", group = G_TS, inline = "ts2")
+cTD = input.bool(false, "ストキャス (TD)", group = G_TS, inline = "ts2",
+     tooltip = "向き: TA 上昇 FVG の陰線吸収 = SHORT / 下降 FVG の陽線吸収 = LONG、TC BUY = LONG / SELL = SHORT、TE ボトム = LONG / トップ = SHORT、" +
+     "TD ロング / ショート (Lab と同じ)。LONG の待機には LONG の合図、SHORT の待機には SHORT の合図だけを使う。\n" +
+     "特殊波形: リポジトリに該当する実装が見つからないため未実装 (入力なし)。選んでいないタイミングは request・計算をしない。")
+cTim = input.string("OR", "タイミングの組合せ", options = ["OR", "AND"], group = G_TS,
+     tooltip = "OR: 接触後、選んだどれか 1 つが成立した足で条件成立。AND: 接触後 N 本以内に選んだ全部が成立 (同じ足でなくてよい) した足で条件成立。")
+
+// ---- 入力: Zone (ZCR-9 と同じ入力名・初期値。種類・時間足ごとの ON / OFF は無い: 選んだペアに含まれる根拠だけを計算する) ----
+var string G_ZW = "Z01 · Zone 共通"
+zHalf = input.float(2.0, "共通の価格帯幅 (中心から上下 $)", minval = 0.0, step = 0.5, group = G_ZW,
+     tooltip = "ZA / ZB / ZC / ZD / ZE の帯 = 中心 ± この値。ZF (FVG) は本来の上下限、ZG は専用の幅を使う。")
+
+var string G_ZA = "Z02a · ZA アキュム (1H / 4H / D)"
+zaKeep1 = input.int(1, "1時間足: 最新から採用する箱数", minval = 1, group = G_ZA)
+zaKeep2 = input.int(1, "4時間足: 最新から採用する箱数", minval = 1, group = G_ZA)
+zaKeep3 = input.int(1, "日足: 最新から採用する箱数", minval = 1, group = G_ZA,
+     tooltip = "形成終了で固定した箱の上辺・下辺 (別々の Zone) のうち、時間足ごとに最新 N 箱だけを使う (Lab と同じ)。")
+
+var string G_ACCP = "Z02a' · Accum Box のパラメータ (ZoneComboLabXAU と同じ)"
+accumRangeLen        = input.int(10,   "Accum判定レンジ本数",  minval = 6,  group = G_ACCP)
+accumBaseLen         = input.int(20,   "基準平均本数",         minval = 10, group = G_ACCP)
+accumAtrLen          = input.int(14,   "ATR本数",             minval = 1,  group = G_ACCP)
+accumMinUpperCloses  = input.int(4,    "上半分の最低終値本数",  minval = 1,  group = G_ACCP)
+accumMinLowerCloses  = input.int(4,    "下半分の最低終値本数",  minval = 1,  group = G_ACCP)
+accumMaxSameColorRun = input.int(4,    "同色連続の上限",       minval = 1,  group = G_ACCP)
+accumAtrMult         = input.float(2.5,  "Accum レンジ幅 / ATR 上限",    minval = 0.5,  step = 0.1,  group = G_ACCP)
+accumBarRatioMax     = input.float(0.70, "Accum 平均値幅/基準平均 上限", minval = 0.1,  step = 0.01, group = G_ACCP)
+accumDriftMax        = input.float(0.30, "Accum ドリフト上限",          minval = 0.05, maxval = 1.0, step = 0.05, group = G_ACCP)
+
+var string G_ZB = "Z02b · ZB MA (EMA)"
+zbLen1 = input.int(3000, "1分足 EMA 本数", minval = 1, group = G_ZB)
+zbWarm1 = input.int(1800, "ZB-1m の助走本数 (5分足。0 = 無効)", minval = 0, group = G_ZB,
+     tooltip = "1分 EMA の有効値を受け取り始めてからこの本数 (5分足) の間は、未収束として ZB-1m を「不明」にする (Zone を作らず、不明の件数に数える)。\n" +
+     "初期値 1800 本 = 1分足 9000 本相当。ZB-5m は「先頭から発注しない助走本数」で扱う。")
+zbLen2 = input.int(3000, "5分足 EMA 本数", minval = 1, group = G_ZB,
+     tooltip = "帯 = EMA ± 共通幅。確定 5分足 k の終わりに置く注文 (足 k+1 で有効) には足 k が確定した時点の値を使う。ta.ema は先頭の足から値を返すので、読み込んだ履歴の先頭側は\n" +
+     "EMA 3000 の初期誤差が残る (「先頭から発注しない助走本数」で外す)。値が na の足 (1分足の履歴が届いていない区間など) は「不明」として MA の帯を作らない。")
+
+var string G_ZC = "Z02c · ZC 水平線 (Swing 高安)"
+zcPiv1 = input.int(6, "1H 左右の本数", minval = 1, group = G_ZC)
+zcPiv2 = input.int(6, "4H 左右の本数", minval = 1, group = G_ZC)
+zcPiv3 = input.int(6, "日足 左右の本数", minval = 1, group = G_ZC)
+zcPiv4 = input.int(6, "週足 左右の本数", minval = 1, group = G_ZC)
+zcMax = input.int(0, "時間足ごとの保持本数 (0 = 無制限)", minval = 0, group = G_ZC,
+     tooltip = "0 = Lab と同じ (登録した水平線は削除しない)。1 以上にすると時間足ごとに新しい順で N 本だけ残す。\n" +
+     "線ごとに個別の帯 (価格 ± 共通幅) を使う (ZCR と同じ)。Lab の統合帯 (水平線の統合距離) は使わない。")
+
+var string G_ZD = "Z02d · ZD 出来高 POC (内蔵計算。MtfPocFeedXAU と同じ式)"
+zdLen1 = input.int(120, "1H POC の本数", minval = 10, maxval = 1000, group = G_ZD)
+zdLen2 = input.int(120, "4H POC の本数", minval = 10, maxval = 1000, group = G_ZD)
+zdLen3 = input.int(120, "日足 POC の本数", minval = 10, maxval = 1000, group = G_ZD)
+zdLen4 = input.int(120, "週足 POC の本数", minval = 10, maxval = 1000, group = G_ZD)
+vpBins = input.int(75, "VP ビン数 (分割数)", minval = 4, maxval = 100, group = G_ZD)
+
+// ---- ZE / ZF の入力 (ZE は ZE を含むペアを選んだときだけ使う: LongFibWave の接続出力 13 系列) ----
+var string G_ZE = "Z02e · ZE フィボ (外部: LongFibWave の出力を受信)"
+zeProto = input.source(close, "FIB protocol", group = G_ZE)
+ze4O = input.source(close, "FIB 4H 起点", group = G_ZE)
+ze4E = input.source(close, "FIB 4H 終点", group = G_ZE)
+ze4D = input.source(close, "FIB 4H 方向", group = G_ZE)
+ze4I = input.source(close, "FIB 4H 波ID", group = G_ZE)
+ze4S = input.source(close, "FIB 4H 状態", group = G_ZE)
+ze4T = input.source(close, "FIB 4H 更新確定時刻", group = G_ZE)
+zeDO = input.source(close, "FIB 日足 起点", group = G_ZE)
+zeDE = input.source(close, "FIB 日足 終点", group = G_ZE)
+zeDD = input.source(close, "FIB 日足 方向", group = G_ZE)
+zeDI = input.source(close, "FIB 日足 波ID", group = G_ZE)
+zeDS = input.source(close, "FIB 日足 状態", group = G_ZE)
+zeDT = input.source(close, "FIB 日足 更新確定時刻", group = G_ZE)
+
+var string G_ZF = "Z02f · ZF FVG / iFVG"
+zfMinW = input.float(3.0, "FVG 最小幅 ($)", minval = 0.0, step = 0.5, group = G_ZF,
+     tooltip = "上昇: low > high[2] / 下降: high < low[2]、幅 (mintick 正規化) >= この値。Zone = FVG 本来の上下限。\n" +
+     "その時間足の確定終値で反対端を抜けたら iFVG、iFVG を確定終値で逆方向に抜けたら無効。日数による失効なし。")
+
+var string G_ZG = "Z02g · ZG ダブル / トリプル トップ・ボトム (1H / 4H / D)"
+zgExp1  = input.bool(true, "1時間足: 時間で消す", group = G_ZG, inline = "zge1")
+zgExpN1 = input.int(24, "本数", minval = 1, group = G_ZG, inline = "zge1")
+zgExp4  = input.bool(true, "4時間足: 時間で消す", group = G_ZG, inline = "zge4")
+zgExpN4 = input.int(12, "本数", minval = 1, group = G_ZG, inline = "zge4")
+zgExpD  = input.bool(true, "日足: 時間で消す", group = G_ZG, inline = "zgeD")
+zgExpND = input.int(5, "本数", minval = 1, group = G_ZG, inline = "zgeD",
+     tooltip = "検知足 = 0 本目。この本数のその時間足が確定した時点で Zone を消す (Lab と同じ)。")
+zgHalf = input.float(2.0, "ZG 帯の幅 (基準価格から上下 $)", minval = 0.0, step = 0.5, group = G_ZG)
+zgRev  = input.float(5.0, "ZG 逆行で消す幅 ($)", minval = 0.0, step = 0.5, group = G_ZG,
+     tooltip = "トップは max(open, close) > 基準価格 + この値、ボトムは min(open, close) < 基準価格 − この値の確定 5分足で消す (Lab と同じ式)。")
+// ---- ZG 検知の入力 (ZoneComboLabXAU.pine と同一) ----
+var string G_ZG1 = "Z02g-1 · ZG 1時間足の検知 (LongTermDoubleTripleTopBottomXAU と同じ処理)"
+zgPiv1   = input.int(4, "1時間足: Pivot 前後の本数", minval = 1, group = G_ZG1)
+zgWave1  = input.float(10.0, "1時間足: 最初の波の最低値幅 ($)", minval = 0.0, step = 0.5, group = G_ZG1)
+zgBuf1   = input.float(5.0, "1時間足: 接近許容幅 ($)", minval = 0.0, step = 0.5, group = G_ZG1)
+zgDist1  = input.float(30.0, "1時間足: 接触間の最低離れ幅 ($)", minval = 0.0, step = 0.5, group = G_ZG1)
+zgGap1   = input.int(8, "1時間足: 接触開始足どうしの最低間隔", minval = 1, group = G_ZG1)
+zgBody1  = input.float(3.0, "1時間足: 反転足の最低実体幅 ($)", minval = 0.0, step = 0.5, group = G_ZG1)
+zgRatio1 = input.float(30.0, "1時間足: 反転足の最低実体比率 (%)", minval = 0.0, maxval = 100.0, step = 1.0, group = G_ZG1)
+zgWait1  = input.int(3, "1時間足: 反転待ち (接触足の後の最大本数)", minval = 0, group = G_ZG1)
+zgMax1   = input.int(24, "1時間足: 基準の最大監視本数", minval = 1, group = G_ZG1)
+zgDir1   = input.bool(false, "1時間足: 最初の山・谷の方向フィルターを使う", group = G_ZG1)
+zgSep1   = input.bool(true, "1時間足: 最低離れ幅フィルターを使う", group = G_ZG1,
+     tooltip = "各項目の意味・判定は LongTermDoubleTripleTopBottomXAU と同じ (本数は1時間足の bar_index)。検知イベント (反転足の確定) で Zone を発動する。")
+var string G_ZG4 = "Z02g-2 · ZG 4時間足の検知 (LongTermDoubleTripleTopBottomXAU と同じ処理)"
+zgPiv4   = input.int(4, "4時間足: Pivot 前後の本数", minval = 1, group = G_ZG4)
+zgWave4  = input.float(60.0, "4時間足: 最初の波の最低値幅 ($)", minval = 0.0, step = 0.5, group = G_ZG4)
+zgBuf4   = input.float(20.0, "4時間足: 接近許容幅 ($)", minval = 0.0, step = 0.5, group = G_ZG4)
+zgDist4  = input.float(80.0, "4時間足: 接触間の最低離れ幅 ($)", minval = 0.0, step = 0.5, group = G_ZG4)
+zgGap4   = input.int(8, "4時間足: 接触開始足どうしの最低間隔", minval = 1, group = G_ZG4)
+zgBody4  = input.float(6.0, "4時間足: 反転足の最低実体幅 ($)", minval = 0.0, step = 0.5, group = G_ZG4)
+zgRatio4 = input.float(30.0, "4時間足: 反転足の最低実体比率 (%)", minval = 0.0, maxval = 100.0, step = 1.0, group = G_ZG4)
+zgWait4  = input.int(3, "4時間足: 反転待ち (接触足の後の最大本数)", minval = 0, group = G_ZG4)
+zgMax4   = input.int(48, "4時間足: 基準の最大監視本数", minval = 1, group = G_ZG4)
+zgDir4   = input.bool(false, "4時間足: 最初の山・谷の方向フィルターを使う", group = G_ZG4)
+zgSep4   = input.bool(true, "4時間足: 最低離れ幅フィルターを使う", group = G_ZG4,
+     tooltip = "各項目の意味・判定は LongTermDoubleTripleTopBottomXAU と同じ (本数は4時間足の bar_index)。検知イベント (反転足の確定) で Zone を発動する。")
+var string G_ZGD = "Z02g-3 · ZG 日足の検知 (LongTermDoubleTripleTopBottomXAU と同じ処理)"
+zgPivD   = input.int(4, "日足: Pivot 前後の本数", minval = 1, group = G_ZGD)
+zgWaveD  = input.float(40.0, "日足: 最初の波の最低値幅 ($)", minval = 0.0, step = 0.5, group = G_ZGD)
+zgBufD   = input.float(20.0, "日足: 接近許容幅 ($)", minval = 0.0, step = 0.5, group = G_ZGD)
+zgDistD  = input.float(120.0, "日足: 接触間の最低離れ幅 ($)", minval = 0.0, step = 0.5, group = G_ZGD)
+zgGapD   = input.int(8, "日足: 接触開始足どうしの最低間隔", minval = 1, group = G_ZGD)
+zgBodyD  = input.float(12.0, "日足: 反転足の最低実体幅 ($)", minval = 0.0, step = 0.5, group = G_ZGD)
+zgRatioD = input.float(30.0, "日足: 反転足の最低実体比率 (%)", minval = 0.0, maxval = 100.0, step = 1.0, group = G_ZGD)
+zgWaitD  = input.int(3, "日足: 反転待ち (接触足の後の最大本数)", minval = 0, group = G_ZGD)
+zgMaxD   = input.int(24, "日足: 基準の最大監視本数", minval = 1, group = G_ZGD)
+zgDirD   = input.bool(false, "日足: 最初の山・谷の方向フィルターを使う", group = G_ZGD)
+zgSepD   = input.bool(true, "日足: 最低離れ幅フィルターを使う", group = G_ZGD,
+     tooltip = "各項目の意味・判定は LongTermDoubleTripleTopBottomXAU と同じ (本数は日足の bar_index)。検知イベント (反転足の確定) で Zone を発動する。")
+
+// ---- 入力: タイミングの詳細 (ZoneComboLabXAU.pine の 03a〜03e と同一。名前・初期値・説明とも) ----
+var string G_TA = "03a · TA 5分足 FVG 吸収 (ACC-5A)"
+fvMinW    = input.float(1.0, "FVG 最小幅 ($)", minval = 0.0, step = 0.1, group = G_TA)
+fvLife    = input.int(10, "FVG 形成後の有効期限 (本)", minval = 0, group = G_TA,
+     tooltip = "形成足 = 0 本目。この本数目まで吸収可能。方向ごとに最新の未吸収 FVG を 1 つだけ監視。")
+fvAbsLife = input.int(12, "吸収後の有効期限 (本)", minval = 0, group = G_TA,
+     tooltip = "吸収足 = 0 本目。この本数目までタイミングとして有効 (ACC-5A の 5 本から変更)。")
+
+var string G_TC = "03c · TC サッツバンド転換 (SatsShortSignal bea7105 と同じ検知)"
+tcWait  = input.int(5, "待ち時間 (分): 最初と最後の成立時刻の差の上限", minval = 1, group = G_TC,
+     tooltip = "選んだ時間足の成立を短い順に同じ方向で揃える。最初の成立から最後の成立までがこの時間以内なら成立 (ちょうども有効)。")
+tcPatA  = input.bool(true, "「帯→フラット」を使う", group = G_TC)
+tcU15   = input.bool(true, "15秒", group = G_TC, inline = "tcA")
+tcU30   = input.bool(true, "30秒", group = G_TC, inline = "tcA")
+tcU60   = input.bool(true, "1分", group = G_TC, inline = "tcA")
+tcU300  = input.bool(false, "5分", group = G_TC, inline = "tcA")
+tcPatB  = input.bool(true, "「フラット→帯＋端の線転換」を使う", group = G_TC)
+tcUB15  = input.bool(false, "15秒", group = G_TC, inline = "tcB")
+tcUB30  = input.bool(true, "30秒", group = G_TC, inline = "tcB")
+tcUB60  = input.bool(true, "1分", group = G_TC, inline = "tcB")
+tcUB300 = input.bool(false, "5分", group = G_TC, inline = "tcB")
+tcClr15  = input.bool(true, "15秒: 元の帯に戻って確定したら成立記録を消す", group = G_TC)
+tcClr30  = input.bool(true, "30秒: 元の帯に戻って確定したら成立記録を消す", group = G_TC)
+tcClr60  = input.bool(true, "1分: 元の帯に戻って確定したら成立記録を消す", group = G_TC)
+tcClr300 = input.bool(true, "5分: 元の帯に戻って確定したら成立記録を消す", group = G_TC)
+tcHtfOn = input.bool(true, "上位足の帯色で時間足を切り替える", group = G_TC,
+     tooltip = "ON: 参照上位足の直近確定足のサッツバンドの色と方向ごとに、下の欄で ON の時間足だけを短い順に揃える。OFF: 上のパターンごとの時間足を使う。")
+tcHtfTf = input.string("240", "参照する上位足", options = ["60", "240", "D"], group = G_TC,
+     tooltip = "60 = 1時間 / 240 = 4時間 / D = 日足 (両パターン共通)")
+var string G_TCHA = "03c-1 · TC 上位足で切替: 帯→フラット"
+tcxA0S0 = input.bool(true, "赤 SELL: 15秒", group = G_TCHA, inline = "tcA0S")
+tcxA0S1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA0S")
+tcxA0S2 = input.bool(false, "1分", group = G_TCHA, inline = "tcA0S")
+tcxA0S3 = input.bool(false, "5分", group = G_TCHA, inline = "tcA0S")
+tcxA0B0 = input.bool(true, "赤 BUY: 15秒", group = G_TCHA, inline = "tcA0B")
+tcxA0B1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA0B")
+tcxA0B2 = input.bool(true, "1分", group = G_TCHA, inline = "tcA0B")
+tcxA0B3 = input.bool(true, "5分", group = G_TCHA, inline = "tcA0B")
+tcxA1S0 = input.bool(true, "フラット SELL: 15秒", group = G_TCHA, inline = "tcA1S")
+tcxA1S1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA1S")
+tcxA1S2 = input.bool(true, "1分", group = G_TCHA, inline = "tcA1S")
+tcxA1S3 = input.bool(true, "5分", group = G_TCHA, inline = "tcA1S")
+tcxA1B0 = input.bool(true, "フラット BUY: 15秒", group = G_TCHA, inline = "tcA1B")
+tcxA1B1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA1B")
+tcxA1B2 = input.bool(true, "1分", group = G_TCHA, inline = "tcA1B")
+tcxA1B3 = input.bool(true, "5分", group = G_TCHA, inline = "tcA1B")
+tcxA2S0 = input.bool(true, "青 SELL: 15秒", group = G_TCHA, inline = "tcA2S")
+tcxA2S1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA2S")
+tcxA2S2 = input.bool(true, "1分", group = G_TCHA, inline = "tcA2S")
+tcxA2S3 = input.bool(true, "5分", group = G_TCHA, inline = "tcA2S")
+tcxA2B0 = input.bool(true, "青 BUY: 15秒", group = G_TCHA, inline = "tcA2B")
+tcxA2B1 = input.bool(true, "30秒", group = G_TCHA, inline = "tcA2B")
+tcxA2B2 = input.bool(false, "1分", group = G_TCHA, inline = "tcA2B")
+tcxA2B3 = input.bool(false, "5分", group = G_TCHA, inline = "tcA2B")
+var string G_TCHB = "03c-2 · TC 上位足で切替: フラット→帯＋端の線転換"
+tcxB0S0 = input.bool(false, "赤 SELL: 15秒", group = G_TCHB, inline = "tcB0S")
+tcxB0S1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB0S")
+tcxB0S2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB0S")
+tcxB0S3 = input.bool(false, "5分", group = G_TCHB, inline = "tcB0S")
+tcxB0B0 = input.bool(false, "赤 BUY: 15秒", group = G_TCHB, inline = "tcB0B")
+tcxB0B1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB0B")
+tcxB0B2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB0B")
+tcxB0B3 = input.bool(true, "5分", group = G_TCHB, inline = "tcB0B")
+tcxB1S0 = input.bool(false, "フラット SELL: 15秒", group = G_TCHB, inline = "tcB1S")
+tcxB1S1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB1S")
+tcxB1S2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB1S")
+tcxB1S3 = input.bool(false, "5分", group = G_TCHB, inline = "tcB1S")
+tcxB1B0 = input.bool(false, "フラット BUY: 15秒", group = G_TCHB, inline = "tcB1B")
+tcxB1B1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB1B")
+tcxB1B2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB1B")
+tcxB1B3 = input.bool(false, "5分", group = G_TCHB, inline = "tcB1B")
+tcxB2S0 = input.bool(false, "青 SELL: 15秒", group = G_TCHB, inline = "tcB2S")
+tcxB2S1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB2S")
+tcxB2S2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB2S")
+tcxB2S3 = input.bool(true, "5分", group = G_TCHB, inline = "tcB2S")
+tcxB2B0 = input.bool(false, "青 BUY: 15秒", group = G_TCHB, inline = "tcB2B")
+tcxB2B1 = input.bool(true, "30秒", group = G_TCHB, inline = "tcB2B")
+tcxB2B2 = input.bool(true, "1分", group = G_TCHB, inline = "tcB2B")
+tcxB2B3 = input.bool(false, "5分", group = G_TCHB, inline = "tcB2B")
+
+var string G_TD = "03d · TD ストキャスMTF (StochMtfSignal SMT-6 の 1分足判定)"
+TD_DIR   = "方向のみ"
+TD_DECEL = "方向または減速"
+tdKPer   = input.int(21, "%K期間",       minval = 1, maxval = 500, group = G_TD, inline = "tdk")
+tdDPer   = input.int(3,  "%D期間",       minval = 1, maxval = 100, group = G_TD, inline = "tdk")
+tdSlow   = input.int(3,  "スローイング", minval = 1, maxval = 100, group = G_TD, inline = "tdk")
+tdUpLv   = input.float(90.0, "上側到達レベル", group = G_TD, inline = "tdl")
+tdLoLv   = input.float(10.0, "下側到達レベル", group = G_TD, inline = "tdl")
+tdReachN = input.int(10, "到達確認本数 (クロス足を含む)", minval = 1, maxval = 500, group = G_TD)
+tdMinMv  = input.float(2.0, "1分足クロス足の最低変化幅 (ポイント)", minval = 0.0, group = G_TD)
+td5Mid   = input.bool(false, "5分足：50条件を使う", group = G_TD)
+td5Mode  = input.string(TD_DECEL, "5分足の方向判定", options = [TD_DIR, TD_DECEL], group = G_TD)
+td15Use  = input.bool(false, "15分足条件を使う", group = G_TD, inline = "td15")
+td15Mid  = input.bool(false, "15分足：50条件を使う", group = G_TD, inline = "td15")
+td15Mode = input.string(TD_DECEL, "15分足の方向判定", options = [TD_DIR, TD_DECEL], group = G_TD,
+     tooltip = "方向のみ: ロング Δ0 > 0 / ショート Δ0 < 0 (K2 は不要)。方向または減速: ロング Δ0 > 0 または Δ1 < Δ0 < 0 / " +
+     "ショート Δ0 < 0 または 0 < Δ0 < Δ1。Δ0 = 0 は不成立。15分足条件が OFF なら使わない (見送りの 15分折り返しとは独立)。")
+tdHfUse  = input.bool(false, "1時間・4時間の見送りフィルタを使う", group = G_TD)
+tdHfUp   = input.float(90.0, "ロング見送り上側レベル", group = G_TD, inline = "tdhf")
+tdHfLo   = input.float(10.0, "ショート見送り下側レベル", group = G_TD, inline = "tdhf")
+tdHfRev15 = input.bool(false, "見送りに15分足の折り返しを要求", group = G_TD, inline = "tdrv")
+tdHfRev60 = input.bool(false, "見送りに1時間足の折り返しを要求", group = G_TD, inline = "tdrv",
+     tooltip = "各項目の意味・判定は StochMtfSignal (SMT-6) と同じ。1分足ごとに判定し、確定 5分足の中の合図だけを使う。")
+
+var string G_TE = "03e · TE ダブル / トリプル (短期 DTB・実体ベース。DoubleTripleTopBottomXAU の 5分 / 15分基準と同じ判定)"
+tePiv     = input.int(4, "山・谷の前後の本数", minval = 1, group = G_TE,
+     tooltip = "5分・15分の基準とも、確定足の実体上端 (トップ) / 実体下端 (ボトム) が左側以上 / 以下 (同値可)・右側より厳密に高い / 低い足を山 / 谷にする。")
+teWait    = input.int(3, "反転待ちの本数", minval = 0, group = G_TE,
+     tooltip = "接近足 = 0 本目。接近足とその後この本数までの確定 5分足で、最初の陰線 (トップ) / 陽線 (ボトム) の確定を検知とする。")
+teB5      = input.float(2.0,  "5分基準 · 接近幅 (実体端 ± $)", minval = 0.0, step = 0.5, group = G_TE)
+teD5      = input.float(5.0,  "5分基準 · 最低離れ幅 ($)", minval = 0.0, step = 0.5, group = G_TE)
+teWv5     = input.float(4.5,  "5分基準 · 途中波の判定幅 ($)", minval = 0.0, step = 0.5, group = G_TE,
+     tooltip = "LAB-14: 確定 5分足の実体波 (上昇中は実体上端の最高値、下降中は実体下端の最安値を追い、極値から実体の反対側がこの幅以上戻ったら確定)。" +
+     "左の Pivot の登録条件と、古い基準を終了する独立した途中波の判定に使う。")
+teMxUse5  = input.bool(true,  "5分基準 · 最大離れ幅制限", group = G_TE, inline = "te5")
+teMx5     = input.float(30.0, "($)", minval = 0.0, step = 0.5, group = G_TE, inline = "te5")
+teB15     = input.float(3.0,  "15分基準 · 接近幅 (実体端 ± $)", minval = 0.0, step = 0.5, group = G_TE)
+teD15     = input.float(9.0,  "15分基準 · 最低離れ幅 ($)", minval = 0.0, step = 0.5, group = G_TE)
+teMxUse15 = input.bool(true,  "15分基準 · 最大離れ幅制限", group = G_TE, inline = "te15")
+teMx15    = input.float(45.0, "($)", minval = 0.0, step = 0.5, group = G_TE, inline = "te15",
+     tooltip = "離れ幅: トップ = 山価格 − 実体下端 / ボトム = 実体上端 − 谷価格。最大は山・谷の次の足から現在の確定 5分足までで測る (上限ちょうどは許容)。" +
+     "制限 ON で最大が最低未満の設定はエラーで停止する。TE は反転が確定した 5分足だけ有効 (次の足へ持ち越さない)。")
+
+// ==== ZCS Select (begin) =====================================================
+//  選択を 1 回だけ配列にする (ペア p の LONG = 2p / SHORT = 2p + 1)。根拠 ID ごとの必要 (zsN00..zsN25、入力だけから決まる simple bool) を
+//  ZCR の採用の入力と同じ名前に置く: ZCR から写した登録・更新・失効の処理が、そのまま「選んだペアに必要な種類・時間足だけ」を扱う。
+//  zsSel (650 要素) は生成区間で作る (小分け配列 zsS01..zsS25 を f_zsSel の引数で結合。CE10116 対策)
+bool zaUse1 = zsN00
+bool zaUse2 = zsN01
+bool zaUse3 = zsN02
+bool zbUse1 = zsN03
+bool zbUse2 = zsN04
+bool zcUse1 = zsN05
+bool zcUse2 = zsN06
+bool zcUse3 = zsN07
+bool zcUse4 = zsN08
+bool zdUse1 = zsN09
+bool zdUse2 = zsN10
+bool zdUse3 = zsN11
+bool zdUse4 = zsN12
+bool zeUse4 = zsN13
+bool zeUseD = zsN14
+bool zeUse  = zeUse4 or zeUseD
+bool zfUse1 = zsN15 or zsN22
+bool zfUse2 = zsN16 or zsN23
+bool zfUse3 = zsN17 or zsN24
+bool zfUse4 = zsN18 or zsN25
+bool zgUse1 = zsN19
+bool zgUse4 = zsN20
+bool zgUseD = zsN21
+// ==== ZCS Select (end) =======================================================
+
+// ---- 取得 (必要な種類・時間足だけ。不要なものは request を呼ばず na / "" のまま) ---------------------------------------
+//  上位足の式・時間足・lookahead は ZCR-9 と同じ (式の中で 1 本ずらし + lookahead_on = 確定した上位足だけ)。
+// ---- ZA: Accum 検出 (ZCR-9 の写し = ZoneComboLabXAU の写し) ----
+// ==== LAB Accum copy (begin) =================================================
+f_acAccumBoxCore(simple int rangeLen, simple int baseLen, simple int atrLen,
+     simple int minUpper, simple int minLower, simple int maxRun,
+     float atrMult, float barRatioMax, float driftMax) =>
+    _atr = ta.atr(atrLen)
+
+    _bodyTop   = math.max(open, close)
+    _bodyBot   = math.min(open, close)
+    _rangeHigh = ta.highest(_bodyTop, rangeLen)
+    _rangeLow  = ta.lowest(_bodyBot, rangeLen)
+    _rangeNow  = _rangeHigh - _rangeLow
+    _rangeMid  = (_rangeHigh + _rangeLow) * 0.5
+
+    _upperCloses = 0
+    _lowerCloses = 0
+    _bullRun = 0
+    _bearRun = 0
+    _maxBullRun = 0
+    _maxBearRun = 0
+
+    for i = 0 to rangeLen - 1
+        _upperCloses += close[i] > _rangeMid ? 1 : 0
+        _lowerCloses += close[i] < _rangeMid ? 1 : 0
+        _isBull = close[i] > open[i]
+        _isBear = close[i] < open[i]
+
+        if _isBull
+            _bullRun += 1
+            _bearRun := 0
+        else if _isBear
+            _bearRun += 1
+            _bullRun := 0
+        else
+            _bullRun := 0
+            _bearRun := 0
+
+        _maxBullRun := math.max(_maxBullRun, _bullRun)
+        _maxBearRun := math.max(_maxBearRun, _bearRun)
+
+    _startMid = (open[rangeLen - 1] + close[rangeLen - 1]) * 0.5
+    _endMid   = (open + close) * 0.5
+    _drift    = math.abs(_endMid - _startMid)
+
+    _condAtr = _atr > 0 and _rangeNow <= _atr * atrMult
+
+    _bodyTopNow = math.max(open, close)
+    _bodyBotNow = math.min(open, close)
+    _rangeShort = ta.highest(_bodyTopNow, rangeLen) - ta.lowest(_bodyBotNow, rangeLen)
+    _rangeBase  = ta.highest(_bodyTopNow, baseLen)  - ta.lowest(_bodyBotNow, baseLen)
+
+    _condBar      = _rangeBase > 0 and _rangeShort <= _rangeBase * barRatioMax
+    _condBalance  = _upperCloses >= minUpper and _lowerCloses >= minLower
+    _condDrift    = _rangeNow > 0 and (_drift / _rangeNow) <= driftMax
+    _condColorRun = _maxBullRun <= maxRun and _maxBearRun <= maxRun
+
+    _condAtr and _condBar and _condBalance and _condDrift and _condColorRun
+
+f_acAccumBoxState(simple int rangeLen, simple int baseLen, simple int atrLen,
+     simple int minUpper, simple int minLower, simple int maxRun,
+     float atrMult, float barRatioMax, float driftMax) =>
+    _isAccum   = f_acAccumBoxCore(rangeLen, baseLen, atrLen, minUpper, minLower, maxRun, atrMult, barRatioMax, driftMax)
+    _accumHigh = ta.highest(math.max(open, close), rangeLen)
+    _accumLow  = ta.lowest(math.min(open, close), rangeLen)
+    _isStart   = _isAccum and not _isAccum[1]          // v6: bool は na にならない (最初の足の [1] は false = v5 の nz(…, false) と同じ)
+
+    var float _top = na
+    var float _bot = na
+    var int   _sid = na
+
+    if _isStart
+        _top := _accumHigh
+        _bot := _accumLow
+        _sid := time
+    if _isAccum
+        _bt = math.max(open, close)
+        _bb = math.min(open, close)
+        _top := math.max(nz(_top, _bt), _bt)
+        _bot := math.min(nz(_bot, _bb), _bb)
+
+    [_sid, _top, _bot, _isAccum ? 1 : 0]
+// ==== LAB Accum copy (end) ===================================================
+
+f_acConfirmed(simple int rangeLen, simple int baseLen, simple int atrLen,
+     simple int minUpper, simple int minLower, simple int maxRun,
+     float atrMult, float barRatioMax, float driftMax) =>
+    [_i, _u, _l, _a] = f_acAccumBoxState(rangeLen, baseLen, atrLen, minUpper, minLower, maxRun, atrMult, barRatioMax, driftMax)
+    [_u[1], _l[1], _i[1], _a[1]]
+
+float f1u = na
+float f1l = na
+int   f1i = na
+int   f1a = na
+if zaUse1
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "60", f_acConfirmed(accumRangeLen, accumBaseLen, accumAtrLen,
+         accumMinUpperCloses, accumMinLowerCloses, accumMaxSameColorRun, accumAtrMult, accumBarRatioMax, accumDriftMax),
+         lookahead = barmerge.lookahead_on)
+    f1u := r0
+    f1l := r1
+    f1i := r2
+    f1a := r3
+float f2u = na
+float f2l = na
+int   f2i = na
+int   f2a = na
+if zaUse2
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "240", f_acConfirmed(accumRangeLen, accumBaseLen, accumAtrLen,
+         accumMinUpperCloses, accumMinLowerCloses, accumMaxSameColorRun, accumAtrMult, accumBarRatioMax, accumDriftMax),
+         lookahead = barmerge.lookahead_on)
+    f2u := r0
+    f2l := r1
+    f2i := r2
+    f2a := r3
+float f3u = na
+float f3l = na
+int   f3i = na
+int   f3a = na
+if zaUse3
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "D", f_acConfirmed(accumRangeLen, accumBaseLen, accumAtrLen,
+         accumMinUpperCloses, accumMinLowerCloses, accumMaxSameColorRun, accumAtrMult, accumBarRatioMax, accumDriftMax),
+         lookahead = barmerge.lookahead_on)
+    f3u := r0
+    f3l := r1
+    f3i := r2
+    f3a := r3
+
+// ---- ZB: EMA (ZCR と同じ取得)。注文の判断 (確定 5分足 k の終わり) には足 k の確定時点の値を使う (次の足の帯 = ZCR の足 k+1 の帯と同じ) ----
+float zbMa1 = na
+if zbUse1
+    zbMa1 := request.security(syminfo.tickerid, "1", ta.ema(close, zbLen1), lookahead = barmerge.lookahead_off)
+float zbMa2 = ta.ema(close, zbLen2)
+
+// ---- ZC: Swing (ZCR-9 の写し) ----
+f_lbPivotConfirmed(simple int len) =>
+    float _ph = ta.pivothigh(high, len, len)
+    float _pl = ta.pivotlow(low,  len, len)
+    int   _pt = na(_ph) ? int(na) : time
+    int   _lt = na(_pl) ? int(na) : time
+    [_ph[1], _pt[1], _pl[1], _lt[1]]
+
+float s1h = na
+int   s1ht = na
+float s1l = na
+int   s1lt = na
+if zcUse1
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "60",  f_lbPivotConfirmed(zcPiv1), lookahead = barmerge.lookahead_on)
+    s1h  := r0
+    s1ht := r1
+    s1l  := r2
+    s1lt := r3
+float s2h = na
+int   s2ht = na
+float s2l = na
+int   s2lt = na
+if zcUse2
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "240", f_lbPivotConfirmed(zcPiv2), lookahead = barmerge.lookahead_on)
+    s2h  := r0
+    s2ht := r1
+    s2l  := r2
+    s2lt := r3
+float s3h = na
+int   s3ht = na
+float s3l = na
+int   s3lt = na
+if zcUse3
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "D",   f_lbPivotConfirmed(zcPiv3), lookahead = barmerge.lookahead_on)
+    s3h  := r0
+    s3ht := r1
+    s3l  := r2
+    s3lt := r3
+float s4h = na
+int   s4ht = na
+float s4l = na
+int   s4lt = na
+if zcUse4
+    [r0, r1, r2, r3] = request.security(syminfo.tickerid, "W",   f_lbPivotConfirmed(zcPiv4), lookahead = barmerge.lookahead_on)
+    s4h  := r0
+    s4ht := r1
+    s4l  := r2
+    s4lt := r3
+
+// ---- ZD: POC (ZCR-9 の写し = MtfPocFeedXAU の f_pocCore / f_feed。f_feed の off = 1 で確定済み上位足だけ) ----
+// ==== FEED POC core (begin) ==================================================
+f_pocCore(bool enabled, int off, int lookback, int bins) =>
+    float poc = na
+    float pUp = na
+    float pLo = na
+    if enabled and lookback > 0 and bins > 0 and bar_index - off >= lookback
+        float hi = na
+        float lo = na
+        bool  ok = true
+        for k = off to off + lookback - 1
+            float h = high[k]
+            float l = low[k]
+            float v = volume[k]
+            if na(h) or na(l) or na(v)
+                ok := false
+                break
+            hi := na(hi) ? h : math.max(hi, h)
+            lo := na(lo) ? l : math.min(lo, l)
+        float rangeAll = ok ? hi - lo : na
+        if ok and rangeAll > 0
+            array<float> bv = array.new_float(bins, 0.0)
+            float bs = rangeAll / bins
+            float total = 0.0
+            for k = off to off + lookback - 1
+                float ch = high[k]
+                float cl = low[k]
+                float cv = volume[k]
+                total += cv
+                float crange = ch - cl
+                if crange <= 0
+                    int bidx = math.max(0, math.min(bins - 1, int((cl - lo) / bs)))
+                    array.set(bv, bidx, array.get(bv, bidx) + cv)
+                else
+                    int b0 = math.max(0, math.floor((cl - lo) / bs) - 1)
+                    int b1 = math.min(bins - 1, math.floor((ch - lo) / bs) + 1)
+                    for bi = b0 to b1
+                        float binBot = lo + bi * bs
+                        float binTop = binBot + bs
+                        float ov = math.min(binTop, ch) - math.max(binBot, cl)
+                        if ov > 0
+                            array.set(bv, bi, array.get(bv, bi) + cv * ov / crange)
+            if total > 0
+                float best  = -1.0
+                int   bestI = 0
+                for bi = 0 to bins - 1
+                    float bvv = array.get(bv, bi)
+                    if bvv > best
+                        best  := bvv
+                        bestI := bi
+                pLo := lo + bestI * bs
+                pUp := pLo + bs
+                poc := (pUp + pLo) / 2.0
+    [poc, pUp, pLo]
+// ==== FEED POC core (end) ====================================================
+
+// 上位足の中で評価: 1 本前 (確定済み) の上位足までで計算 → [区画下限, 区画上限, 対象足時刻]
+f_feed(bool enabled, int lookback, int bins) =>
+    [pc, up, lo] = f_pocCore(enabled, 1, lookback, bins)
+    int   tk = time[1]
+    float tOut = not enabled ? 0.0 : na(tk) ? na : na(pc) ? -float(tk) : float(tk)
+    [enabled ? lo : na, enabled ? up : na, tOut]
+
+float zdL1 = na
+float zdU1 = na
+float zdT1 = na
+if zdUse1
+    [r0, r1, r2] = request.security(syminfo.tickerid, "60",  f_feed(zdUse1, zdLen1, vpBins), lookahead = barmerge.lookahead_on)
+    zdL1 := r0
+    zdU1 := r1
+    zdT1 := r2
+float zdL2 = na
+float zdU2 = na
+float zdT2 = na
+if zdUse2
+    [r0, r1, r2] = request.security(syminfo.tickerid, "240", f_feed(zdUse2, zdLen2, vpBins), lookahead = barmerge.lookahead_on)
+    zdL2 := r0
+    zdU2 := r1
+    zdT2 := r2
+float zdL3 = na
+float zdU3 = na
+float zdT3 = na
+if zdUse3
+    [r0, r1, r2] = request.security(syminfo.tickerid, "D",   f_feed(zdUse3, zdLen3, vpBins), lookahead = barmerge.lookahead_on)
+    zdL3 := r0
+    zdU3 := r1
+    zdT3 := r2
+float zdL4 = na
+float zdU4 = na
+float zdT4 = na
+if zdUse4
+    [r0, r1, r2] = request.security(syminfo.tickerid, "W",   f_feed(zdUse4, zdLen4, vpBins), lookahead = barmerge.lookahead_on)
+    zdL4 := r0
+    zdU4 := r1
+    zdT4 := r2
+float zdProto = 10001      // 内蔵計算なので protocol は常に正しい値 (ZCR と同じ定数)
+
+// ---- ZF: FVG (ZCR-9 の写し) ----
+// ==== LAB FVG copy (begin) ===================================================
+f_fvgConfirmed(float minWidth) =>
+    bool  _bull = low > high[2]
+    bool  _bear = high < low[2]
+    float _top  = _bull ? low : _bear ? low[2] : na
+    float _bot  = _bull ? high[2] : _bear ? high : na
+    int   _dir  = (_bull or _bear) and math.round_to_mintick(_top - _bot) >= minWidth ? (_bull ? 1 : -1) : 0
+    [time[1], time_close[1], close[1], _dir[1], _top[1], _bot[1]]
+// ==== LAB FVG copy (end) =====================================================
+
+int   g1k = na
+int   g1kc = na
+float g1c = na
+int   g1d = na
+float g1t = na
+float g1b = na
+if zfUse1
+    [r0, r1, r2, r3, r4, r5] = request.security(syminfo.tickerid, "60",  f_fvgConfirmed(zfMinW), lookahead = barmerge.lookahead_on)
+    g1k  := r0
+    g1kc := r1
+    g1c  := r2
+    g1d  := r3
+    g1t  := r4
+    g1b  := r5
+int   g2k = na
+int   g2kc = na
+float g2c = na
+int   g2d = na
+float g2t = na
+float g2b = na
+if zfUse2
+    [r0, r1, r2, r3, r4, r5] = request.security(syminfo.tickerid, "240", f_fvgConfirmed(zfMinW), lookahead = barmerge.lookahead_on)
+    g2k  := r0
+    g2kc := r1
+    g2c  := r2
+    g2d  := r3
+    g2t  := r4
+    g2b  := r5
+int   g3k = na
+int   g3kc = na
+float g3c = na
+int   g3d = na
+float g3t = na
+float g3b = na
+if zfUse3
+    [r0, r1, r2, r3, r4, r5] = request.security(syminfo.tickerid, "D",   f_fvgConfirmed(zfMinW), lookahead = barmerge.lookahead_on)
+    g3k  := r0
+    g3kc := r1
+    g3c  := r2
+    g3d  := r3
+    g3t  := r4
+    g3b  := r5
+int   g4k = na
+int   g4kc = na
+float g4c = na
+int   g4d = na
+float g4t = na
+float g4b = na
+if zfUse4
+    [r0, r1, r2, r3, r4, r5] = request.security(syminfo.tickerid, "W",   f_fvgConfirmed(zfMinW), lookahead = barmerge.lookahead_on)
+    g4k  := r0
+    g4kc := r1
+    g4c  := r2
+    g4d  := r3
+    g4t  := r4
+    g4b  := r5
+
+// ---- ZG: ダブル / トリプル トップ・ボトム (ZCR-9 の写し。検知器は重いので必要な時間足だけ) ----
+// ==== ZG LTB copy (begin) ===================================================
+//  LongTermDoubleTripleTopBottomXAU.pine (LTB-15, 9e92c02) の検知処理 (LtB1 / LtH / ltNew1 / ltCand1 / ltStep1 / ltRevWhy) の写し。
+//  【変更】EPS → ZG_EPS (この位置で使うため)、基準ごとに 2 回目以後の接触群の実体極値 gx を保持し、検知イベント D の末尾 (16 番目) に
+//  Zone の基準価格 (トップ = max(1 回目の山, gx) / ボトム = min(1 回目の谷, gx)) を加える。検知の判定・接触の数え方は変えない
+float ZG_EPS = 1e-7
+// 監視基準 1 個 (トップ = 実体上端の山 / ボトム = 実体下端の谷)
+type LtB1
+    int    id
+    int    side               // -1 = トップ / 1 = ボトム
+    float  lvl                // 基準価格 P (トップ = 実体上端 / ボトム = 実体下端)
+    int    pvT                // 実際の Pivot 足の time / time_close は使わない
+    int    cfT                // 登録 (右側 N 本目) の足の time / time_close (この時刻から利用可能)
+    int    cfTc
+    int    aBar               // 登録した足 (この足では接触・反転を見ない)
+    int    pvBar              // 実際の Pivot 足の bar_index (最大監視本数の起算 = 0 本目 / 1 回目の接触開始足)
+    int    cnt      = 1       // 接触回数 (基準 Pivot = 1 回目)。不採用の接触も数える
+    bool   inC      = true    // 帯に接触中
+    int    lastSt             // 直前の接触開始足の bar_index
+    int    sepN     = 0       // 直前の接触が終わってから帯を離れていた足の本数
+    float  sepX               // その足の実体の極値 (トップ = 実体下端の最小 / ボトム = 実体上端の最大)
+    bool   elig     = false   // 現在の接触がシグナル対象 (開始時に固定)
+    bool   waiting  = false   // 現在の接触で反転待ち中
+    int    waitEnd            // 反転待ちの最後の足 (接触開始足 + 反転待ち)
+    int    stBar              // 現在の接触の開始足 bar_index / time / time_close / 接触価格 (トップ = high / ボトム = low)
+    int    stT
+    int    stTc
+    float  stP
+    string why      = ""      // 現在の接触の不採用・未検知の理由 (1 文字ずつ: G 間隔不足 / S 離れ幅不足 / Z 実体端が帯外 /
+                              //   C 反転方向の色ではない / B 実体幅不足 / R 実体比率不足 / E 接触終了 / W 反転待ち終了 / V 基準無効化 / T 監視期限終了)
+    float  gx                 // 【ZG 追加】2 回目以後の接触群の実体極値 (トップ = 実体上端の最高 / ボトム = 実体下端の最安。接触開始から検知足まで)
+
+type LtH
+    int    piv
+    float  wave               // 最初の波の最低値幅
+    float  buf                // 接近許容幅 (基準帯 = P ± buf)
+    float  dist               // 接触間の最低離れ幅
+    int    gapN               // 接触開始足どうしの最低間隔
+    float  bodyMin            // 反転足の最低実体幅
+    float  ratio              // 反転足の最低実体比率 (0〜1)
+    int    wait               // 反転待ち
+    int    maxN               // 最大監視本数
+    bool   dirOn              // 最初の山・谷の方向フィルター (新しい基準の登録候補だけ)
+    bool   sepOn              // 最低離れ幅フィルター (OFF なら離れ幅を採用条件から外す)
+    array<float> bu           // 直近 (2N + 1) 本の実体上端・実体下端・高値・安値・time
+    array<float> bd
+    array<float> hh
+    array<float> ll
+    array<int>   ts
+    array<LtB1>  bases
+    int    seq      = 0       // ID (確定した Pivot 候補ごとに消費)
+    int    prevT
+    int    sSide    = 0       // 参照系列 (山・谷が交互) の最後の要素: 種類 (-1 山 / 1 谷 / 0 なし)・価格
+    float  sP
+    int    aSide    = 0       // その直前の要素 (反対側)
+    float  aP
+    int    pSide    = 0       // 方向フィルターの比較対象 = 系列で最後の要素の直前の同種 (種類が切り替わる時に更新前の aSide / aP から保存。
+    float  pP                 //   同種の極値更新中は維持する)
+
+ltNew1(int piv, float wave, float buf, float dist, int gapN, float bodyMin, float ratio, int wait, int maxN, bool dirOn, bool sepOn) =>
+    LtH.new(piv, wave, buf, dist, gapN, bodyMin, ratio, wait, maxN, dirOn, sepOn, array.new_float(), array.new_float(), array.new_float(),
+         array.new_float(), array.new_int(), array.new<LtB1>())
+
+ltAdd(string s, string ch) =>
+    str.contains(s, ch) ? s : s + ch
+
+ltAddAll(string s, string w) =>
+    string out = s
+    int n = str.length(w)
+    if n > 0
+        for i = 0 to n - 1
+            out := ltAdd(out, str.substring(w, i, i + 1))
+    out
+
+ltEvB1(LtB1 g, string ty) =>
+    ";" + ty + "," + str.tostring(g.id) + "," + str.tostring(g.side) + "," + str.tostring(g.lvl, "#.########") + "," +
+         str.tostring(g.pvT) + "," + str.tostring(g.cfT) + "," + str.tostring(g.cfTc)
+
+ltEvS1(LtB1 g, string ty) =>
+    ltEvB1(g, ty) + "," + str.tostring(g.cnt) + "," + str.tostring(g.stT) + "," + str.tostring(g.stTc) + "," + str.tostring(g.stP, "#.########")
+
+// 反転足の条件 (すべて満たせば ""、満たさない理由を返す)。トップ = 陰線・実体上端が帯内 / ボトム = 陽線・実体下端が帯内
+ltRevWhy(LtH S, bool top, float P, float o, float h, float l, float c) =>
+    string w = ""
+    float edge = top ? math.max(o, c) : math.min(o, c)
+    if edge < P - S.buf - ZG_EPS or edge > P + S.buf + ZG_EPS
+        w += "Z"
+    if top ? not (c < o) : not (c > o)
+        w += "C"
+    float body = math.abs(c - o)
+    if body < S.bodyMin - ZG_EPS
+        w += "B"
+    float rng = h - l
+    if rng <= 0 or body < rng * S.ratio - ZG_EPS
+        w += "R"
+    w
+
+// 確定した Pivot 候補 1 個: 参照系列の更新 → 最初の波の値幅 → Pivot 確定までの接触履歴 → 登録
+ltCand1(LtH S, int side, float P, int pvT, int t, int tc, int bi) =>
+    string ev = ""
+    int N = S.piv
+    S.seq += 1
+    // 参照系列: 同じ種類が続けば、山はより高い (同値は後の足)・谷はより低いものに更新。更新しない同種 Pivot は追加しない
+    bool adopt = false
+    if S.sSide == side
+        if side == -1 ? P >= S.sP : P <= S.sP
+            S.sP := P
+            adopt := true
+    else
+        // 種類の切り替え: 更新前の aSide / aP (= 今回と同種の直前の要素) を方向フィルターの比較対象に保存
+        S.pSide := S.aSide
+        S.pP    := S.aP
+        S.aSide := S.sSide
+        S.aP    := S.sP
+        S.sSide := side
+        S.sP    := P
+        adopt   := true
+    // 最初の波: 直前の反対側 Pivot だけを見る (無ければ作らない。さらに古い Pivot へ探し直さない)
+    if adopt and S.aSide == -side and S.maxN >= N
+        bool waveOk = side == -1 ? P - S.aP >= S.wave - ZG_EPS : S.aP - P >= S.wave - ZG_EPS
+        // 最初の山・谷の方向フィルター (ON のときだけ): トップ = P > 前の山 + ZG_EPS / ボトム = P < 前の谷 − ZG_EPS。前の同種が無ければ登録しない
+        bool dirOk = not S.dirOn or (S.pSide == side and (side == -1 ? P > S.pP + ZG_EPS : P < S.pP - ZG_EPS))
+        if waveOk and dirOk
+            // Pivot 足 (1 回目の接触開始) から登録足までの右側 N 本の接触履歴。離れてから再び接触していれば採用しない
+            bool  inC    = true
+            bool  second = false
+            int   sepN   = 0
+            float sepX   = na
+            for j = N + 1 to 2 * N
+                bool ct = array.get(S.hh, j) >= P - S.buf - ZG_EPS and array.get(S.ll, j) <= P + S.buf + ZG_EPS
+                if ct
+                    if not inC
+                        second := true
+                    inC := true
+                else
+                    inC := false
+                    sepN += 1
+                    float x = side == -1 ? array.get(S.bd, j) : array.get(S.bu, j)
+                    sepX := na(sepX) ? x : side == -1 ? math.min(sepX, x) : math.max(sepX, x)
+            if not second
+                LtB1 g = LtB1.new(S.seq, side, P, pvT, t, tc, bi, bi - N, inC = inC, lastSt = bi - N, sepN = sepN, sepX = sepX)
+                array.push(S.bases, g)
+                ev += ltEvB1(g, "R")
+    ev
+
+// 1時間足 1 本 (確定 OHLC) の処理。返り値の形は ltStep と同じ (ブロック + イベント)
+//   C (接触開始: 回数・開始足・high / low・シグナル対象 0/1・理由) / D (検知) / Y (シグナル対象の接触が未検知で終了: 理由) /
+//   V,id,待機中,理由 (終値無効化) / T,id,待機中,理由 (監視期限) / R (登録) / E (終了)
+ltStep1(LtH S, float o, float h, float l, float c, int t, int tc, int bi) =>
+    string ev = ""
+    float bu = math.max(o, c)
+    float bd = math.min(o, c)
+    int N = S.piv
+    int W = 2 * N + 1
+    array.push(S.bu, bu)
+    array.push(S.bd, bd)
+    array.push(S.hh, h)
+    array.push(S.ll, l)
+    array.push(S.ts, t)
+    if array.size(S.bu) > W
+        array.shift(S.bu)
+        array.shift(S.bd)
+        array.shift(S.hh)
+        array.shift(S.ll)
+        array.shift(S.ts)
+    // 実体 Pivot (左側は同値可・右側は厳密)。右側 N 本目のこの足で確定。
+    //   LTB-8: 同じ足が山と谷の両方なら、その足は参照系列に採用せず基準も作らない (系列は変えない。ID は山・谷それぞれ消費する)
+    if array.size(S.bu) == W
+        float mh = array.get(S.bu, N)
+        float ml = array.get(S.bd, N)
+        bool isH = true
+        bool isL = true
+        for j = 0 to W - 1
+            if j < N
+                isH := isH and mh >= array.get(S.bu, j)
+                isL := isL and ml <= array.get(S.bd, j)
+            if j > N
+                isH := isH and mh > array.get(S.bu, j)
+                isL := isL and ml < array.get(S.bd, j)
+        int pvT = array.get(S.ts, N)
+        if isH and isL
+            S.seq += 2
+        else
+            if isH
+                ev += ltCand1(S, -1, mh, pvT, t, tc, bi)
+            if isL
+                ev += ltCand1(S, 1, ml, pvT, t, tc, bi)
+    // 各基準 (新しい基準から): ⓪ 監視期限 → ① 終値無効化 → ② 接触・反転。登録した足は飛ばす
+    int ng = array.size(S.bases)
+    if ng > 0
+        for i = ng - 1 to 0
+            LtB1 g = array.get(S.bases, i)
+            if g.aBar < bi
+                bool  top = g.side == -1
+                float P   = g.lvl
+                bool  fin = false
+                if bi - g.pvBar > S.maxN
+                    fin := true
+                    ev += ";T," + str.tostring(g.id) + "," + (g.waiting ? "1" : "0") + "," + ltAdd(g.why, "T")
+                else if top ? c > P + S.buf + ZG_EPS : c < P - S.buf - ZG_EPS
+                    fin := true
+                    ev += ";V," + str.tostring(g.id) + "," + (g.waiting ? "1" : "0") + "," + ltAdd(g.why, "V")
+                else
+                    // 接触 = high ≥ P − buf かつ low ≤ P + buf (ヒゲを含む)。接触していない足 = 帯から離れた足
+                    bool ct = h >= P - S.buf - ZG_EPS and l <= P + S.buf + ZG_EPS
+                    if ct
+                        if not g.inC
+                            // 新しい接触の開始: 回数を数え、シグナル対象かを開始時に固定 (間隔・離れ幅。不採用でも回数は消費する)
+                            g.cnt += 1
+                            g.inC := true
+                            string why = ""
+                            bool gapOk = bi - g.lastSt >= S.gapN
+                            bool sepOk = not S.sepOn or (g.sepN > 0 and (top ? P - g.sepX >= S.dist - ZG_EPS : g.sepX - P >= S.dist - ZG_EPS))
+                            if not gapOk
+                                why += "G"
+                            if not sepOk
+                                why += "S"
+                            g.elig    := gapOk and sepOk and g.cnt <= 3
+                            g.why     := why
+                            g.lastSt  := bi
+                            g.stBar   := bi
+                            g.stT     := t
+                            g.stTc    := tc
+                            g.stP     := top ? h : l
+                            g.sepN    := 0
+                            g.sepX    := na
+                            g.waiting := g.elig
+                            g.waitEnd := bi + S.wait
+                            ev += ltEvS1(g, "C") + "," + (g.elig ? "1" : "0") + "," + why
+                            if not g.elig and g.cnt >= 3
+                                fin := true
+                        // 【ZG 追加】2 回目以後の接触群の実体極値 (検知の判定には使わない)
+                        if g.cnt >= 2
+                            g.gx := na(g.gx) ? (top ? bu : bd) : top ? math.max(g.gx, bu) : math.min(g.gx, bd)
+                        // 反転待ち (接触開始足 = 0 本目〜反転待ちの本数目。接触が続いている足だけ)
+                        if g.waiting
+                            string fw = ltRevWhy(S, top, P, o, h, l, c)
+                            if fw == ""
+                                g.waiting := false
+                                ev += ltEvS1(g, "D") + "," + str.tostring(t) + "," + str.tostring(tc) + "," + str.tostring(bi - g.stBar) + "," +
+                                     str.tostring(bu, "#.########") + "," + str.tostring(bd, "#.########") + "," +
+                                     str.tostring(top ? math.max(P, g.gx) : math.min(P, g.gx), "#.########")     // 【ZG 追加】Zone の基準価格
+                                if g.cnt >= 3
+                                    fin := true
+                            else
+                                g.why := ltAddAll(g.why, fw)
+                                if bi >= g.waitEnd
+                                    g.waiting := false
+                                    g.why := ltAdd(g.why, "W")
+                                    ev += ";Y," + str.tostring(g.id) + "," + g.why
+                                    if g.cnt >= 3
+                                        fin := true
+                    else
+                        // 帯から離れた足: 接触の終了 (待機中ならその接触の待機も終了) と、離れ幅の記録 (実体)
+                        if g.inC
+                            g.inC := false
+                            if g.waiting
+                                g.waiting := false
+                                g.why := ltAdd(g.why, "E")
+                                ev += ";Y," + str.tostring(g.id) + "," + g.why
+                                if g.cnt >= 3
+                                    fin := true
+                        g.sepN += 1
+                        float x = top ? bd : bu
+                        g.sepX := na(g.sepX) ? x : top ? math.min(g.sepX, x) : math.max(g.sepX, x)
+                if fin
+                    array.remove(S.bases, i)
+                    ev += ";E," + str.tostring(g.id)
+    string hd = "B," + str.tostring(t) + "," + str.tostring(tc) + "," + str.tostring(S.prevT) + "," + str.tostring(array.size(S.bases)) +
+         "," + str.tostring(bi)
+    S.prevT := t
+    hd + ev
+// ==== ZG LTB copy (end) =====================================================
+
+f_zgCore(int k, bool on) =>
+    var LtH S = k == 0 ? ltNew1(zgPiv1, zgWave1, zgBuf1, zgDist1, zgGap1, zgBody1, zgRatio1 / 100.0, zgWait1, zgMax1, zgDir1, zgSep1) :
+         k == 1 ? ltNew1(zgPiv4, zgWave4, zgBuf4, zgDist4, zgGap4, zgBody4, zgRatio4 / 100.0, zgWait4, zgMax4, zgDir4, zgSep4) :
+         ltNew1(zgPivD, zgWaveD, zgBufD, zgDistD, zgGapD, zgBodyD, zgRatioD / 100.0, zgWaitD, zgMaxD, zgDirD, zgSepD)
+    var string prevBlk = ""
+    string blk = on ? ltStep1(S, open, high, low, close, time, time_close, bar_index) : ""
+    string out = prevBlk == "" ? blk : prevBlk + ";" + blk
+    prevBlk := blk
+    out[1]
+string zgPk1 = ""
+if zgUse1
+    zgPk1 := request.security(syminfo.tickerid, "60",  f_zgCore(0, zgUse1), lookahead = barmerge.lookahead_on)
+string zgPk4 = ""
+if zgUse4
+    zgPk4 := request.security(syminfo.tickerid, "240", f_zgCore(1, zgUse4), lookahead = barmerge.lookahead_on)
+string zgPkD = ""
+if zgUseD
+    zgPkD := request.security(syminfo.tickerid, "D",   f_zgCore(2, zgUseD), lookahead = barmerge.lookahead_on)
+
+// ---- 上位足サッツバンド (ZoneComboLabXAU の LAB-23 と同じ: ltb.htfBandNow() の 4 値を上位足の評価の中で UDT 1 個に詰めて lookahead_on で読み、
+//      上位足と同時に確定したチャート足 (time_close >= 上位足の time_close) はその足の帯、それ以外は 1 本前 (確定済み) の帯。フィルター OFF なら呼ばない) ----
+//  帯の値: 1 = 青 (終値が LINE1・LINE2・STB の 3 本より上)、-1 = 赤 (3 本より下)、0 = フラット、na = 線が計算できない (LabTimingXAU の f_satBand / htfBandNow)
+type DfBand
+    int b         // 現在の上位足の帯
+    int tc        // 現在の上位足の time_close
+    int bp        // 1 本前の帯
+    int tcp       // 1 本前の time_close
+
+f_dfBandReq() =>
+    [b0, tc0, bp0, tcp0] = ltb.htfBandNow()
+    DfBand.new(b0, tc0, bp0, tcp0)
+
+f_dfPick(DfBand r) =>
+    int v = na
+    if not na(r)
+        if not na(r.tc)
+            v := time_close >= r.tc ? r.b : r.bp
+    v
+
+string fbTfS = fbTf == "日足" ? "D" : fbTf == "1H" ? "60" : "240"
+DfBand fbR = na
+if fbUse
+    fbR := request.security(syminfo.tickerid, fbTfS, f_dfBandReq(), lookahead = barmerge.lookahead_on)
+int  fbBand     = f_dfPick(fbR)
+bool fbFlatBoth = fbFlat == "両方向を許可"
+
+// 標準 (通常ローソク足) の 5分チャートでだけ発注する (ZCR と同じ条件)
+bool hlRun = timeframe.isminutes and timeframe.multiplier == 5 and chart.is_standard
+
+// ---- タイミングの取得 (ZoneComboLabXAU と同じ式・時間足・lookahead。選んだタイミングだけ request と計算をする) ------------------
+//  TA: 5分足の確定済みの値 (Lab と同じ。ロジック区間は履歴参照しないため、ここで取り出す)
+float labC1 = close[1]      // TA FVG の中央足 / 接触の範囲 (前の終値)
+float labO1 = open[1]
+float labH2 = high[2]
+float labL2 = low[2]
+//  TC: 15秒 (20 要素)・30秒 (16)・1分 (16) は確定 5分足の中の各足 (request.security_lower_tf)、5分はこのチャート足、参照上位足 (8 値)。
+//  Lab と同じ関数・時間足・ignore_invalid_timeframe。違い: cTC のときだけ取得し、下位足のタプルはその場で ltb.TcLtf に、上位足の 8 値は
+//  上位足の評価の中で UDT 1 個 (TcHtf) に詰める (全 request のタプル要素の合計 127 以内に収めるため。Lab LAB-23 の DfBand と同じ方法)
+type TcHtf
+    int h1t
+    int h1b
+    int h1n
+    int h2t
+    int h2b
+    int h2n
+    int hc
+    int hcn
+
+f_tcHtfReq() =>
+    [h1t, h1b, h1n, h2t, h2b, h2n, hc, hcn] = ltb.htfBand()
+    TcHtf.new(h1t, h1b, h1n, h2t, h2b, h2n, hc, hcn)
+
+ltb.TcLtf tcQ15 = na
+ltb.TcLtf tcQ30 = na
+ltb.TcLtf tcQ60 = na
+ltb.TcCur tcQ5  = na
+TcHtf     tcHt  = na
+if cTC
+    [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19] =
+         request.security_lower_tf(syminfo.tickerid, "15S", ltb.tcEvt15(), ignore_invalid_timeframe = true)
+    tcQ15 := ltb.TcLtf.new(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19)
+    [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] =
+         request.security_lower_tf(syminfo.tickerid, "30S", ltb.tcEvt(), ignore_invalid_timeframe = true)
+    tcQ30 := ltb.TcLtf.new(b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, na, na, na, na)
+    [c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15] =
+         request.security_lower_tf(syminfo.tickerid, "1", ltb.tcEvt(), ignore_invalid_timeframe = true)
+    tcQ60 := ltb.TcLtf.new(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, na, na, na, na)
+    [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15] = ltb.tcEvt()
+    tcQ5 := ltb.TcCur.new(d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15)
+    tcHt := request.security(syminfo.tickerid, tcHtfTf, f_tcHtfReq(), lookahead = barmerge.lookahead_on)
+int tcH1t = na
+int tcH1b = na
+int tcH1n = na
+int tcH2t = na
+int tcH2b = na
+int tcH2n = na
+int tcHc  = na
+int tcHcn = na
+if not na(tcHt)
+    tcH1t := tcHt.h1t
+    tcH1b := tcHt.h1b
+    tcH1n := tcHt.h1n
+    tcH2t := tcHt.h2t
+    tcH2b := tcHt.h2b
+    tcH2n := tcHt.h2n
+    tcHc  := tcHt.hc
+    tcHcn := tcHt.hcn
+// TC の状態と設定 (Lab と同じ。ライブラリの別名だけ lt → ltb)
+var ltb.TcState tcS = ltb.tcNew()
+var ltb.TcCfg  tcCfg = ltb.TcCfg.new(tcWait, tcPatA, tcU15, tcU30, tcU60, tcU300, tcPatB, tcUB15, tcUB30, tcUB60, tcUB300,
+     tcClr15, tcClr30, tcClr60, tcClr300, tcHtfOn, array.from(tcxA0S0, tcxA0S1, tcxA0S2, tcxA0S3, tcxA0B0, tcxA0B1, tcxA0B2, tcxA0B3, tcxA1S0, tcxA1S1, tcxA1S2, tcxA1S3,
+     tcxA1B0, tcxA1B1, tcxA1B2, tcxA1B3, tcxA2S0, tcxA2S1, tcxA2S2, tcxA2S3, tcxA2B0, tcxA2B1, tcxA2B2, tcxA2B3,
+     tcxB0S0, tcxB0S1, tcxB0S2, tcxB0S3, tcxB0B0, tcxB0B1, tcxB0B2, tcxB0B3, tcxB1S0, tcxB1S1, tcxB1S2, tcxB1S3,
+     tcxB1B0, tcxB1B1, tcxB1B2, tcxB1B3, tcxB2S0, tcxB2S1, tcxB2S2, tcxB2S3, tcxB2B0, tcxB2B1, tcxB2B2, tcxB2B3))
+//  TD: StochMtfSignal (SMT-6) の判定を 1分コンテキストで (Lab と同じ式。cTD のときだけ取得)
+array<int> labTdDir  = na
+array<int> labTdTc   = na
+array<int> labTdSkip = na
+if cTD
+    [r0, r1, r2] = request.security_lower_tf(syminfo.tickerid, "1", ltb.tdSig(tdKPer, tdDPer, tdSlow, tdUpLv, tdLoLv, tdReachN,
+         tdMinMv, td5Mid, td5Mode == TD_DECEL, td15Use, td15Mid, td15Mode == TD_DECEL, tdHfUse, tdHfUp, tdHfLo, tdHfRev15, tdHfRev60),
+         ignore_invalid_timeframe = true)
+    labTdDir  := r0
+    labTdTc   := r1
+    labTdSkip := r2
+// TD で使った設定 (検証表示用)
+string tdSetTxt = "5分 " + td5Mode + "・50 " + (td5Mid ? "ON" : "OFF") + " / 15分 " +
+     (td15Use ? td15Mode + "・50 " + (td15Mid ? "ON" : "OFF") : "OFF") + " / 1H4H見送り " +
+     (tdHfUse ? "ON (L≧" + str.tostring(tdHfUp) + " / S≦" + str.tostring(tdHfLo) + (tdHfRev15 or tdHfRev60 ? " + 折り返し" +
+     (tdHfRev15 ? " 15分" : "") + (tdHfRev60 ? " 1時間" : "") : "") + ")" : "OFF")
+//  TE: Lab LAB-15 から 15分基準は基準を登録しない (TE は 5分基準だけで検知する) ので、15分足の request はしない (値は na = 15分の窓は進まない)
+float labTe15T = na
+float labTe15B = na
+int   labTe15t = na
+
+// ==== ZCTS Logic (begin) =====================================================
+//  この区間は tests/zcts_sim.py が Python に機械変換して実行する (履歴参照 x[1] を使わない・na との算術 / 比較をしない)。
+//  価格はすべて syminfo.mintick 単位の整数 (ティック)。時刻は ms。
+//  ZCS (ZoneConfluenceStrategyXAU.pine) から写した型・関数・登録ブロック、ZoneComboLabXAU.pine から写したタイミングの型・関数・処理は
+//  byte 一致 (タイミングの処理は字下げ +4 と lt → ltb、TC の呼び出しの引数だけ違う。テストが照合)。
+//  ZCS と違うのは、ペア (2 根拠) の候補・接触・指値の代わりの「選択全体 × 方向」の候補・接触 (武装 → 到達)・待機・成行。
+
+// TE の設定矛盾 (ZoneComboLabXAU と同じ)
+if teMxUse5 and teMx5 < teD5
+    runtime.error("ZCL TE: 5分基準の最大離れ幅 (" + str.tostring(teMx5) + " $) が最低離れ幅 (" + str.tostring(teD5) + " $) より小さい設定です。")
+if teMxUse15 and teMx15 < teD15
+    runtime.error("ZCL TE: 15分基準の最大離れ幅 (" + str.tostring(teMx15) + " $) が最低離れ幅 (" + str.tostring(teD15) + " $) より小さい設定です。")
+
+// Zone 1 個。先頭 12 項目と inv / dead / zgUse / zgShow は Lab の LbZone と同じ並び・意味
+type LbZone
+    int   id
+    int   typ                 // 0 ZA / 1 ZB / 2 ZC / 3 ZD / 4 ZF / 5 ZE / 6 ZG (Lab と同じ番号)
+    int   tf
+    int   sub                 // ZA 1 上辺 / -1 下辺、ZC 1 高値 / -1 安値、ZF 1 上昇 FVG / -1 下降 FVG、ZE 波の方向、ZG 1 トップ / -1 ボトム、他 0
+    float ctr
+    float bot
+    float top
+    float infoA               // ZE: 比率 / ZG: 回数 (2 ダブル / 3 トリプル) / ZD: 区画下限 / ZA: 下辺
+    float infoB               // ZG: 検知足の bar_index / ZE: 更新確定時刻 / ZD: 区画上限 / ZA: 上辺
+    int   key
+    int   aBar                // 登録した 5分足 (次の足から接触)
+    int   aTime
+    bool  inv      = false    // ZF: iFVG
+    bool  dead     = false
+    bool  zgUse    = true
+    bool  zgShow   = true
+    int   gid      = 0        // 登録時の根拠 ID (ZF は FVG の ID 15..18。タッチ時点の根拠 ID は f_zcGid)
+    int   lv       = 0        // ZE: 水準の番号 0..3 (0.236 / 0.382 / 0.5 / 0.618)
+    int   tb       = na       // 帯の下端 (ティック)
+    int   tt       = na       // 帯の上端 (ティック)
+    bool  isOn     = false    // 接触中
+    int   outT     = na       // 帯の完全に外側が続いている最初の足の time (na = 外側でない / 不明)
+
+// 形成中の Accum (Lab の LbAcc と同じ)
+type LbAcc
+    int   tf
+    int   aid
+    float up
+    float lo
+
+// 根拠 ID ごとの価格順の索引 (登録時の根拠 ID 0..21 = LbZone.gid。iFVG は FVG と同じ索引で、状態は f_zcGid で見る。3 / 4 = ZB は毎足作り直す)
+type ZsIdx
+    array<int>    bot          // 帯の下端 (ティック)。同値は登録順
+    array<LbZone> z
+    int           maxW = 0     // 入れた帯の幅の最大 (ティック)
+
+// ---- タイミングの型 (ZoneComboLabXAU と同一) ----
+// タイミング 1 個 (成立足 = 0 本目)
+type LbTev
+    int    id
+    int    kind               // 1 TA / 2 TC / 3 TE / 4 TD
+    int    side
+    int    eBar
+    bool   used   = false
+    string desc
+    int    aBar               // TE: 検知した基準の接近足 (待機の到達足以後か判定する)
+
+// TE: 基準足ごとの直近 (2N + 1) 本の実体上端・実体下端 (0 = 5分 / 1 = 15分)
+type LbDtW
+    array<float> hs
+    array<float> ls
+    int   lastT
+
+// TE: 短期 DTB の基準 (山 = トップ / 谷 = ボトム)
+type LbDt
+    int   tf                  // 0 = 5分 / 1 = 15分
+    int   side                // -1 = トップ (SHORT) / 1 = ボトム (LONG)
+    float lvl                 // 基準の実体端
+    int   aBar                // 登録した確定 5分足
+    bool  away                // 最低離れ幅を満たしている (次の接近を数えられる)
+    int   cnt      = 1        // 接近回数 (山・谷そのものが 1 回目)
+    bool  waiting  = false
+    int   appBar
+    int   waitEnd
+    float ext                 // 山・谷の次の足からの実体下端の最小値 (トップ) / 実体上端の最大値 (ボトム)
+    // LAB-14 (5分基準だけ): DoubleTripleTopBottomXAU DTB-7〜DTB-11 の状態
+    int   apT                 // 最新の接近の 5分足の time
+    bool  wUp      = false    // 途中波: true = 上昇中 / false = 下降中
+    float wX                  // 途中波: 追っている極値
+    int   wXT                 // 途中波: 極値足の time (同値は後の足)
+    int   wOT                 // 途中波: 直前に確定した反対側の極値足の time
+    float wOX                 // 途中波: 直前に確定した反対側の極値の実体価格
+    bool  wEnd     = false    // 途中波: 独立した山 (トップ) / 谷 (ボトム) が確定した (監視終了)
+    float preX                // 左の Pivot 中央足の時点で確定していた直前の反対側の極値
+    float midX                // 左の Pivot 足より後の確定 5分足の極値 (ボトム = 実体上端の最高値 / トップ = 実体下端の最安値)
+    float tMid                // ダブルトップ: 接近時に固定した中央の谷
+    float tPk                 // ダブルトップ: 接近足から反転の陰線までの実体上端の最高値 (右の山)
+    float rvO                 // ダブルボトム: 陰線の接近足の始値 (反転の陽線はこれを上回る終値が必要)
+    // LAB-17 (5分基準だけ): DoubleTripleTopBottomXAU DTB-12〜DTB-14 の状態
+    float wXW                 // 途中波: 今の区間のヒゲ先の極値 (上昇中 = 高値の最高値 / 下降中 = 安値の最安値)
+    float lwk                 // 左の山・谷の足のヒゲ先 (トップ = 高値 / ボトム = 安値)
+    bool  bOk      = true     // 左の実体端が終値で無効化されていない
+    bool  mB       = false    // 今の接近が左の実体端に一致した
+    bool  mW       = false    // 今の接近が左のヒゲ先に一致した
+    int   raEnd               // 取り消した反転待ちの元の期限 (この足まではヒゲ側への接近を離れ幅の再到達なしで受け付ける)
+
+// TA: 監視中の 5分足 FVG (ACC-5A AcFvg と同じ)
+type LbFvg
+    int   id
+    int   dir                 // 1 = 上昇 FVG (SHORT 吸収用) / -1 = 下降 FVG (LONG 吸収用)
+    int   fBar
+    float lo
+    float hi
+
+// 選択全体 × 方向 1 個 (LONG / SHORT。ZCS の ZsPd をペアから選択全体へ一般化し、待機を加えたもの)
+type ZtU
+    int    d                   // 1 LONG / -1 SHORT
+    string id                  // 注文 ID ("ZCTS-L" / "ZCTS-S")
+    bool   on    = false       // 接触中 (ZCS と同じ: 接触した足から離脱するまで、新しい接触 = 待機の開始にならない)
+    int    hb    = na          // 接触の帯 (離脱判定に使う。ティック)
+    int    ht    = na
+    int    outT  = na          // 接触の帯の完全に外側が続いている最初の足の time
+    array<LbZone> kz           // 最後に触れた候補 (候補 1 個 = AND は選んだ根拠の数の Zone / OR は Zone 1 個。根拠 ID は kg に同じ並び)
+    array<int>    kg
+    bool   arm   = false       // 武装 (確定足 k の終わりに置き、足 k+1 の安値 <= 上端 (LONG) / 高値 >= 下端 (SHORT) で接触)
+    int    aL    = na          // 武装した候補帯 (ティック) と Zone
+    int    aT    = na
+    array<LbZone> az
+    array<int>    ag
+    int    cL    = na          // 作業: 候補の探索結果
+    int    cT    = na
+    array<LbZone> cz
+    array<int>    cg
+    bool   w     = false       // 待機中
+    int    wBar  = na          // 接触足 (0 本目)
+    int    wTime = na          // 接触足の time
+    int    wL    = na          // 起点の帯 (ティック。接触した候補帯のまま固定)
+    int    wT    = na
+    array<LbZone> wz           // 起点の Zone (待機中は置き換えない)
+    array<int>    wg
+    array<bool>   wf           // タイミングごとの成立済み (0 TA / 1 TC / 2 TE / 3 TD)。この待機の間だけ
+    array<int>    wfB          // 成立した経過本数 (表示用)
+    string why   = ""          // 最後の見送り理由
+    int    nCt   = 0           // 接触 (武装した帯への到達)
+    int    nWait = 0           // 待機の開始
+    int    nExp  = 0           // 期限切れ
+    int    nRel  = 0           // 起点の Zone の失効で解除
+    int    nSat  = 0           // 条件成立
+    int    nOrd  = 0           // 発注
+    int    nFill = 0           // 約定
+    array<int> nSk             // 見送り: 0 待機中の接触 / 1 保有中 / 2 両方向同時 / 3 上位足フィルター / 4 発注開始前・助走 / 5 不正足
+
+type ZcSt
+    int   zSeq     = 0
+    int   nAccOut  = 0       // 採用箱数から外れた Accum の辺
+    int   nIfvg    = 0       // FVG → iFVG
+    int   nFvgDead = 0       // iFVG の再突破で無効
+    int   ma1N     = 0       // 1分 EMA の有効値を受け取った有効足の本数 (ZB-1m の助走)
+    int   nBars    = 0       // 確定 5分足の本数
+    int   nBad     = 0       // 不正足
+    int   nCt      = 0       // 確認済みの決済済み取引の数
+    int   tSeq     = 0       // ここから Lab の LbSt と同じ名前 (タイミングの写しが使う)
+    int   fvSeq    = 0
+    int   nTA      = 0
+    int   nTC      = 0
+    int   nTE      = 0
+    int   nTD      = 0
+    int   nTdSkL   = 0
+    int   nTdSkS   = 0
+    int   nTdSkD   = 0
+    int   maxTevs  = 0
+    int   nNode    = 0       // この足の候補探索で調べた Zone の数
+    int   maxNode  = 0
+
+array<string> ZC_GN = array.from("ZA-1H", "ZA-4H", "ZA-D", "ZB-1m", "ZB-5m", "ZC-1H", "ZC-4H", "ZC-D", "ZC-W", "ZD-1H", "ZD-4H", "ZD-D", "ZD-W",
+     "ZE-4H", "ZE-D", "ZF-FVG-1H", "ZF-FVG-4H", "ZF-FVG-D", "ZF-FVG-W", "ZG-1H", "ZG-4H", "ZG-D", "ZF-iFVG-1H", "ZF-iFVG-4H", "ZF-iFVG-D", "ZF-iFVG-W")
+float  EPS     = 1e-7
+bool   dsZone  = false
+int    ZC_M1   = 60000
+
+var ZcSt st = ZcSt.new()
+var array<ZsIdx>  zsIx       = array.new<ZsIdx>()
+var array<ZtU>    ztUs       = array.new<ZtU>()         // 有効な方向 (LONG → SHORT の順)
+var array<int>    zsG        = array.new_int()          // 選んだ根拠 ID (昇順)
+var array<bool>   zsSelA     = array.from(zsN00, zsN01, zsN02, zsN03, zsN04, zsN05, zsN06, zsN07, zsN08, zsN09, zsN10, zsN11, zsN12,
+     zsN13, zsN14, zsN15, zsN16, zsN17, zsN18, zsN19, zsN20, zsN21, zsN22, zsN23, zsN24, zsN25)
+var array<bool>   ztTs       = array.from(cTA, cTC, cTE, cTD)    // 選んだタイミング (0 TA / 1 TC / 2 TE / 3 TD)
+var array<LbZone> zsTz       = array.new<LbZone>()      // 作業: この足で触れた候補 (Zone を候補ごとに並べる)
+var array<int>    zsTg       = array.new_int()
+bool zsAnd  = zsComb == "AND"
+bool ztAndT = cTim == "AND"
+var array<LbZone> zcMa       = array.new<LbZone>()      // ZB の 2 Zone (1分 EMA / 5分 EMA。帯は足ごとに置き直す)
+var array<bool>   zcMaOk     = array.new_bool(2, false) // ZB の帯が有効
+var array<LbZone> zcSwZ      = array.new<LbZone>()      // 水平線 (保持本数を使うときだけ。登録順)
+var array<LbZone> lbAccZ     = array.new<LbZone>()      // 採用中の Accum の上辺・下辺 (登録順)
+var array<LbAcc>  lbAccs     = array.new<LbAcc>()       // 形成中の Accum
+var array<int>    lbAccLast  = array.new_int(3, na)
+var array<int>    lbPivLastH = array.new_int(4, na)
+var array<int>    lbPivLastL = array.new_int(4, na)
+var array<float>  lbPocLast  = array.new_float(4, na)
+var array<LbZone> lbPocCur   = array.new<LbZone>(4, na)
+var array<int>    lbZdStat   = array.new_int(4, 0)      // 0 OFF / 1 正常 / 2 計算不能 / 3 履歴不足 / 8 OFF (時刻 0) / 9 異常
+var array<LbZone> lbFvgs     = array.new<LbZone>()      // ZF (FVG / iFVG)
+var array<int>    lbFvgLast  = array.new_int(4, na)
+var array<int>    lbZeStat   = array.new_int(2, 0)      // 0 OFF / 1 有効な波 / 2 波なし / 3 保留中 / 8 外部側 OFF / 9 未接続・誤接続
+var array<float>  lbZeLast   = array.new_float(10, na)
+var array<LbZone> lbZeZ      = array.new<LbZone>()
+var array<LbZone> lbZgZ      = array.new<LbZone>()
+var array<int>    lbZgUsed   = array.new_int()
+var array<int>    lbZgLast   = array.new_int(3, na)
+var array<int>    lbDeadNow  = array.new_int()
+var array<int>    zcNZone    = array.new_int(26, 0)     // 根拠 ID ごとの登録本数 (ZB は 0。ZF は FVG の ID 15..18 に数える)
+var array<int>    zcMaUnk    = array.new_int(2, 0)      // MA が不明だった有効足 (系列ごと)
+// タイミング (ZoneComboLabXAU と同一)
+var array<LbTev>  lbTevs  = array.new<LbTev>()
+var array<LbDtW>  lbDtWs  = array.new<LbDtW>()     // TE: 5分 / 15分の窓
+var array<LbDt>   lbDts   = array.new<LbDt>()      // TE: 追跡中の基準 (Zone の到達とは無関係に常時)
+// LAB-14: 5分基準の左側の波判定 (全確定 5分足で 1 本の実体波を追う。side = 0 なので終了判定はしない) と、5分窓と同じ並びの各足の判定
+var LbDt          lbLw    = LbDt.new(0, 0, na, na, false)
+var array<bool>   lbWvH   = array.new_bool()       // その足の確定時に上昇波の山候補 (直前の谷から teWv5 以上)
+var array<bool>   lbWvL   = array.new_bool()       // その足の確定時に下降波の谷候補 (直前の山から teWv5 以上)
+var array<float>  lbWvO   = array.new_float()      // その足の確定時に保持していた直前の反対側の極値の実体価格
+var array<int>    lbWvT   = array.new_int()        // その足の time
+var array<float>  lbWkH   = array.new_float()      // LAB-17: その足の高値 (左の山のヒゲ先)
+var array<float>  lbWkL   = array.new_float()      // LAB-17: その足の安値 (左の谷のヒゲ先)
+var LbFvg lbFvUp = na                               // TA: 監視中の上昇 FVG
+var LbFvg lbFvDn = na
+
+// 閾値 (ティック。値幅が指定幅以上になる最初のティック)
+f_zcTicks(float usd) =>
+    math.max(1, math.ceil(usd / syminfo.mintick - 1e-9))
+int        zcDepT  = f_zcTicks(zcDepW)
+int        zcDepMs = zcDepMin * ZC_M1
+int        zsXT    = f_zcTicks(zsX)                     // SL / TP の値幅 (ティック)
+
+f_zaUse(int k) =>
+    k == 0 ? zaUse1 : k == 1 ? zaUse2 : zaUse3
+
+f_zaKeep(int k) =>
+    k == 0 ? zaKeep1 : k == 1 ? zaKeep2 : zaKeep3
+
+f_zbUse(int k) =>
+    k == 0 ? zbUse1 : zbUse2
+
+f_zcUse(int k) =>
+    k == 0 ? zcUse1 : k == 1 ? zcUse2 : k == 2 ? zcUse3 : zcUse4
+
+f_zdUse(int k) =>
+    k == 0 ? zdUse1 : k == 1 ? zdUse2 : k == 2 ? zdUse3 : zdUse4
+
+// ==== LAB copy use (begin) — ZoneComboLabXAU.pine と同一 ====
+f_zfUse(int k) =>
+    k == 0 ? zfUse1 : k == 1 ? zfUse2 : k == 2 ? zfUse3 : zfUse4
+
+f_zgUse(int k) =>
+    k == 0 ? zgUse1 : k == 1 ? zgUse4 : zgUseD
+
+f_zgExpOn(int k) =>
+    k == 0 ? zgExp1 : k == 1 ? zgExp4 : zgExpD
+
+f_zgExpN(int k) =>
+    k == 0 ? zgExpN1 : k == 1 ? zgExpN4 : zgExpND
+
+f_zeUse(int k) =>
+    zeUse and (k == 0 ? zeUse4 : zeUseD)
+
+// ==== LAB copy use (end) ====
+
+// この集計に「表示だけ」の ZG は無い (Lab の f_zgShow の位置)
+f_zgShow(int k) =>
+    false
+
+// ==== LAB copy zgParse (begin) — ZoneComboLabXAU.pine と同一 ====
+f_zgParse(string pk, int lastT, int tcNow) =>
+    array<float> out = array.new_float()
+    int lt = lastT
+    if not na(pk) and pk != ""
+        array<string> evs = str.split(pk, ";")
+        bool take = false
+        float cbi = na
+        for i = 0 to array.size(evs) - 1
+            string e = array.get(evs, i)
+            if e != ""
+                array<string> f = str.split(e, ",")
+                string ty = array.get(f, 0)
+                if ty == "B"
+                    int sT = int(str.tonumber(array.get(f, 1)))
+                    int sC = int(str.tonumber(array.get(f, 2)))
+                    take := not na(sT) and (na(lt) or sT > lt) and not na(sC) and sC <= tcNow
+                    if take
+                        lt  := sT
+                        cbi := str.tonumber(array.get(f, 5))
+                        array.push(out, 0)
+                        array.push(out, cbi)
+                        array.push(out, na)
+                        array.push(out, na)
+                        array.push(out, na)
+                        array.push(out, na)
+                else if take and ty == "D" and array.size(f) > 16
+                    array.push(out, 1)
+                    array.push(out, cbi)
+                    array.push(out, str.tonumber(array.get(f, 1)))
+                    array.push(out, str.tonumber(array.get(f, 2)))
+                    array.push(out, str.tonumber(array.get(f, 7)))
+                    array.push(out, str.tonumber(array.get(f, 16)))
+    [lt, out]
+
+// ==== LAB copy zgParse (end) ====
+
+f_inc(array<int> a, int ix, int v) =>
+    array.set(a, ix, array.get(a, ix) + v)
+    true
+
+// Lab の表示用の呼び出しを受けるだけ (何もしない)
+f_dsDel(LbZone z, bool b) =>
+    true
+
+f_dsRename(LbZone z) =>
+    true
+
+f_dsAdd(LbZone z) =>
+    true
+
+// 索引 ix の中で下端が v 以上の最初の位置 / v より大きい最初の位置 (ZCR の f_zcLower / f_zcUpper と同じ二分探索)
+f_zsLower(ZsIdx ix, int v) =>
+    int lo = 0
+    int hi = array.size(ix.bot)
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if array.get(ix.bot, mid) < v
+            lo := mid + 1
+        else
+            hi := mid
+    lo
+
+f_zsUpper(ZsIdx ix, int v) =>
+    int lo = 0
+    int hi = array.size(ix.bot)
+    while lo < hi
+        int mid = int((lo + hi) / 2)
+        if array.get(ix.bot, mid) <= v
+            lo := mid + 1
+        else
+            hi := mid
+    lo
+
+// Zone を対象に入れる (ZCR の f_lbAdd の位置。根拠 ID・ZE の水準・帯のティック (下端・上端を別々に丸める) は ZCR と同じ式)。
+//  索引は登録時の根拠 ID ごと。ZCR の「接触中の引き継ぎ」は持たない (接触はペア・方向ごとに f_zsContact で持つ)
+f_lbAdd(LbZone z) =>
+    z.gid := z.typ == 0 ? z.tf : z.typ == 2 ? 5 + z.tf : z.typ == 3 ? 9 + z.tf : z.typ == 5 ? 13 + z.tf : z.typ == 4 ? 15 + z.tf : 19 + z.tf
+    if z.typ == 5
+        z.lv := z.infoA == 0.236 ? 0 : z.infoA == 0.382 ? 1 : z.infoA == 0.5 ? 2 : 3
+    z.tb := math.round(z.bot / syminfo.mintick)
+    z.tt := math.round(z.top / syminfo.mintick)
+    ZsIdx ix = array.get(zsIx, z.gid)
+    ix.maxW := math.max(ix.maxW, z.tt - z.tb)
+    int pos = f_zsUpper(ix, z.tb)
+    array.insert(ix.bot, pos, z.tb)
+    array.insert(ix.z, pos, z)
+    f_inc(zcNZone, z.gid, 1)
+    if z.typ == 4
+        array.push(lbFvgs, z)
+    true
+
+// Zone を外す (ZCR の f_lbRemoveS の位置)。索引から除く
+f_lbRemoveS(LbZone z) =>
+    ZsIdx ix = array.get(zsIx, z.gid)
+    int pos = f_zsLower(ix, z.tb)
+    bool fnd = false
+    while not fnd and pos < array.size(ix.z)
+        LbZone q = array.get(ix.z, pos)
+        if q.id == z.id
+            fnd := true
+        else
+            pos += 1
+    if fnd
+        array.remove(ix.bot, pos)
+        array.remove(ix.z, pos)
+    true
+
+// FVG を外す (Lab の f_lbRemove の位置)
+f_lbRemove(LbZone z) =>
+    int fi = 0
+    bool ff = false
+    while not ff and fi < array.size(lbFvgs)
+        LbZone q = array.get(lbFvgs, fi)
+        if q.id == z.id
+            ff := true
+        else
+            fi += 1
+    if ff
+        array.remove(lbFvgs, fi)
+    f_lbRemoveS(z)
+
+// ==== LAB copy funcs (begin) — ZoneComboLabXAU.pine と同一 ====
+f_lbNew(int typ, int tf, int sub, float ctr, float bot, float top, float a, float b, int key) =>
+    st.zSeq += 1
+    LbZone z = LbZone.new(st.zSeq, typ, tf, sub, ctr, bot, top, a, b, key, bar_index, time)
+    z
+
+f_zgKill(int i) =>
+    LbZone z = array.remove(lbZgZ, i)
+    if z.zgUse
+        f_lbRemoveS(z)
+        array.push(lbDeadNow, z.id)
+    if dsZone and z.zgShow
+        f_dsDel(z, false)
+    z.dead := true
+    true
+
+f_zeClear(int k) =>
+    int n = array.size(lbZeZ)
+    if n > 0
+        for i = n - 1 to 0
+            LbZone z = array.get(lbZeZ, i)
+            if z.tf == k
+                array.remove(lbZeZ, i)
+                f_lbRemoveS(z)
+                if dsZone
+                    f_dsDel(z, false)
+                z.dead := true
+                array.push(lbDeadNow, z.id)
+    true
+
+f_zeSet(int k, float o, float e, float d, float id, float t) =>
+    array<float> rs = array.from(0.236, 0.382, 0.5, 0.618)
+    for j = 0 to 3
+        float r = array.get(rs, j)
+        float p = e + r * (o - e)
+        LbZone z = f_lbNew(5, k, int(d), p, p - zHalf, p + zHalf, r, t, int(id))
+        f_lbAdd(z)
+        array.push(lbZeZ, z)
+    int b = k * 5
+    array.set(lbZeLast, b, o)
+    array.set(lbZeLast, b + 1, e)
+    array.set(lbZeLast, b + 2, d)
+    array.set(lbZeLast, b + 3, id)
+    array.set(lbZeLast, b + 4, 1)
+    true
+
+f_zeSame(int k, float o, float e, float d, float id) =>
+    int b = k * 5
+    array.get(lbZeLast, b + 4) == 1 and array.get(lbZeLast, b) == o and array.get(lbZeLast, b + 1) == e and array.get(lbZeLast, b + 2) == d
+         and array.get(lbZeLast, b + 3) == id
+
+f_lbAccFix(LbAcc q) =>
+    LbZone zu = f_lbNew(0, q.tf, 1, q.up, q.up - zHalf, q.up + zHalf, q.lo, q.up, q.aid)
+    LbZone zl = f_lbNew(0, q.tf, -1, q.lo, q.lo - zHalf, q.lo + zHalf, q.lo, q.up, q.aid)
+    f_lbAdd(zu)
+    f_lbAdd(zl)
+    array.push(lbAccZ, zu)
+    array.push(lbAccZ, zl)
+    int nk = 0
+    for i = 0 to array.size(lbAccZ) - 1
+        LbZone qz = array.get(lbAccZ, i)
+        if qz.tf == q.tf
+            nk += 1
+    while nk > 2 * f_zaKeep(q.tf)
+        int oi = 0
+        bool fnd = false
+        while not fnd
+            LbZone qz = array.get(lbAccZ, oi)
+            if qz.tf == q.tf
+                fnd := true
+            else
+                oi += 1
+        LbZone zo = array.remove(lbAccZ, oi)
+        f_lbRemoveS(zo)
+        if dsZone
+            f_dsDel(zo, false)
+        zo.dead := true
+        array.push(lbDeadNow, zo.id)
+        st.nAccOut += 1
+        nk -= 1
+    true
+
+// ==== LAB copy funcs (end) ====
+
+// 水平線を 1 本登録する (Lab の f_swAdd の位置。Lab の統合はしない。線ごとに個別の帯 = 価格 ± 共通幅)。
+//  保持本数 > 0 のときだけ、その時間足の古い線を外す
+f_swAdd(int k, int sub, float pv, int pt) =>
+    LbZone z = f_lbNew(2, k, sub, pv, pv - zHalf, pv + zHalf, na, na, pt)
+    f_lbAdd(z)
+    if zcMax > 0
+        array.push(zcSwZ, z)
+        int nk = 0
+        for i = 0 to array.size(zcSwZ) - 1
+            LbZone qz = array.get(zcSwZ, i)
+            if qz.tf == k
+                nk += 1
+        while nk > zcMax
+            int oi = 0
+            bool fnd = false
+            while not fnd
+                LbZone qz = array.get(zcSwZ, oi)
+                if qz.tf == k
+                    fnd := true
+                else
+                    oi += 1
+            LbZone zo = array.remove(zcSwZ, oi)
+            f_lbRemoveS(zo)
+            zo.dead := true
+            nk -= 1
+    true
+
+// ZB の帯をこの足用に置き直す (v = 直前の足が確定した時点の EMA。na = 不明)
+f_zcMaSet(int k, bool use, float v) =>
+    LbZone mz = array.get(zcMa, k)
+    if use and not na(v)
+        mz.ctr := v
+        mz.bot := v - zHalf
+        mz.top := v + zHalf
+        mz.tb  := math.round(mz.bot / syminfo.mintick)
+        mz.tt  := math.round(mz.top / syminfo.mintick)
+        array.set(zcMaOk, k, true)
+    else
+        array.set(zcMaOk, k, false)
+        if use
+            f_inc(zcMaUnk, k, 1)
+    true
+
+// タッチ時点の根拠 ID。ZF は Zone のその時点の状態で FVG (15..18) か iFVG (22..25) のどちらか 1 つ (同じ Zone が両方に数えられることは無い)
+f_zcGid(LbZone z) =>
+    z.typ == 4 and z.inv ? 22 + z.tf : z.gid
+
+// 根拠 ID g (0..25) の索引
+f_zsIxOf(int g) =>
+    array.get(zsIx, g >= 22 ? g - 7 : g)
+
+// Zone z が、方向 d のペアの根拠 ID g として使えるか: 有効 (消えていない・ZB は帯が有効)、タッチ時点の根拠 ID が g (ZF は FVG / iFVG の状態で
+//  別の ID)、通常 FVG (g = 15..18) は向きが d と同じ (上昇 FVG = LONG だけ / 下降 FVG = SHORT だけ。iFVG と他の種類は条件なし)
+f_zsOk(LbZone z, int g, int d) =>
+    not z.dead and (z.typ != 1 or array.get(zcMaOk, z.tf)) and f_zcGid(z) == g and (g < 15 or g > 18 or z.sub == d)
+
+// 発注時の通常 FVG の接近条件 (ZCR-9 の K1 と同じ意味: FVG 自身の帯へ LONG は上から・SHORT は下から触れる場合だけ根拠にする)。
+//  LONG は確定足の終値 c > その FVG の上端、SHORT は c < 下端 (価格が既に FVG の帯の中なら置かない)。iFVG と他の種類は条件なし
+f_zsFvgSide(LbZone z, int g, int d, int c) =>
+    g < 15 or g > 18 or (d == 1 ? c > z.tt : c < z.tb)
+
+// ZB の索引をこの足の帯で作り直す (f_zcMaSet の後)
+f_zsMaIdx() =>
+    for k = 0 to 1
+        ZsIdx ix = array.get(zsIx, 3 + k)
+        array.clear(ix.bot)
+        array.clear(ix.z)
+        if array.get(zcMaOk, k)
+            LbZone mz = array.get(zcMa, k)
+            array.push(ix.bot, mz.tb)
+            array.push(ix.z, mz)
+            ix.maxW := math.max(ix.maxW, mz.tt - mz.tb)
+    true
+
+// 上位足サッツバンドで方向 d の新規注文を許可するか (フィルター OFF = 常に許可。na = 許可しない)
+f_zsFbOk(int d) =>
+    not fbUse or (not na(fbBand) and (fbBand == d or (fbBand == 0 and fbFlatBoth)))
+
+// ---- タイミングの関数 (ZoneComboLabXAU と同一) ----
+// LAB-14 (TE 5分基準): DoubleTripleTopBottomXAU の f_inSeg / f_wave / f_waveInit / f_dtNg と同じ判定
+f_teInSeg(int a, int s, int e) =>
+    not na(a) and (na(s) or a >= s) and a < e + 300000
+
+// 途中波を確定 5分足 1 本 (実体上端 h / 実体下端 l / time t) で更新。基準と同じ側の極値が確定し、接近幅の上下どちらかの外側にあり、
+//  最新の接近がその波の区間 (直前の反対側の極値足の開始 〜 極値足の終わり) に入らなければ wEnd を立てる
+//  LAB-17 (DTB-12): hw / lw = その足のヒゲ先。区間のヒゲ先の極値 (wXW) も追い、確定した極値の実体端とヒゲ先のどちらかが有効な
+//  左の基準 (実体端 = bOk のとき / ヒゲ先 = lwk) の接近幅に入っていれば独立した途中波にしない
+f_teNear(LbDt g, float x) =>
+    not na(x) and ((g.bOk and math.abs(x - g.lvl) <= teB5 + EPS) or (not na(g.lwk) and math.abs(x - g.lwk) <= teB5 + EPS))
+
+f_teWave(LbDt g, float h, float l, int t, float hw, float lw) =>
+    bool  cf  = false
+    float cx  = na
+    float cxW = na
+    int   cxT = na
+    int   cxS = na
+    if g.wUp
+        if h >= g.wX
+            g.wX  := h
+            g.wXT := t
+            g.wXW := na(g.wXW) ? hw : math.max(g.wXW, hw)
+        else if l <= g.wX - teWv5 + EPS
+            if g.side == -1
+                cf  := true
+                cx  := g.wX
+                cxW := g.wXW
+                cxT := g.wXT
+                cxS := g.wOT
+            g.wOT := g.wXT
+            g.wOX := g.wX
+            g.wUp := false
+            g.wX  := l
+            g.wXT := t
+            g.wXW := lw
+        else
+            g.wXW := na(g.wXW) ? hw : math.max(g.wXW, hw)
+    else
+        if l <= g.wX
+            g.wX  := l
+            g.wXT := t
+            g.wXW := na(g.wXW) ? lw : math.min(g.wXW, lw)
+        else if h >= g.wX + teWv5 - EPS
+            if g.side == 1
+                cf  := true
+                cx  := g.wX
+                cxW := g.wXW
+                cxT := g.wXT
+                cxS := g.wOT
+            g.wOT := g.wXT
+            g.wOX := g.wX
+            g.wUp := true
+            g.wX  := h
+            g.wXT := t
+            g.wXW := hw
+        else
+            g.wXW := na(g.wXW) ? lw : math.min(g.wXW, lw)
+    if cf
+        bool ind = not f_teNear(g, cx) and not f_teNear(g, cxW)
+        if ind and not f_teInSeg(g.apT, cxS, cxT)
+            g.wEnd := true
+    g.wEnd
+
+// 登録時の初期化: Pivot 中央足 (time = pvT・基準価格) を極値として、窓の右側 (登録時点までの確定 5分足) を順に流す
+f_teWaveInit(LbDt g, LbDtW tw, int pvT) =>
+    g.wUp := g.side == -1
+    g.wX  := g.lvl
+    g.wXT := pvT
+    g.wOT := na
+    g.wXW := na(g.lwk) ? g.lvl : g.lwk
+    int n = math.min(math.min(array.size(tw.hs), array.size(lbWvT)), array.size(lbWkH))
+    if n > tePiv + 1
+        for j = tePiv + 1 to n - 1
+            f_teWave(g, array.get(tw.hs, j), array.get(tw.ls, j), array.get(lbWvT, j), array.get(lbWkH, j), array.get(lbWkL, j))
+    g.wEnd
+
+// LAB-17 (DTB-12): 5分基準の接近。左 (有効な実体端 lvl / ヒゲ先 lwk) × 右 (この足の実体端 rb / ヒゲ先 rw) の 4 組のどれかの差が接近幅以内。
+//  返り値 = [左の実体端に一致 / 左のヒゲ先に一致]
+f_teApHit(LbDt g, float rb, float rw) =>
+    bool hB = g.bOk and (math.abs(rb - g.lvl) <= teB5 + EPS or math.abs(rw - g.lvl) <= teB5 + EPS)
+    bool hW = not na(g.lwk) and (math.abs(rb - g.lwk) <= teB5 + EPS or math.abs(rw - g.lwk) <= teB5 + EPS)
+    [hB, hW]
+
+// ダブルトップの最低離れ幅不足 (左の山 − 固定した中央の谷 / 右の山 − 固定した中央の谷 のどちらかが teD5 未満、または未取得)
+f_teDtNg(LbDt g) =>
+    g.tf == 0 and g.side == -1 and not (g.lvl - g.tMid >= teD5 - EPS and g.tPk - g.tMid >= teD5 - EPS)
+
+f_tcPName(int p) =>
+    p == 0 ? "帯→フラット" : "フラット→帯＋端の線転換"
+
+// タイミング: 方向・種類が合い、未使用・待機の開始以後・有効期限内の最新の位置 (-1 = なし)。
+//  TE は反転の確定足 = この足だけ、検知した接近足も待機の開始以後 (待機ごとに判定。同じ足の適格な TE は消費時に 1 件へまとめる)。
+//  TD はこの確定 5分足の中の 1分合図だけ (待機の到達足以後の 5分足。同じ 5分足の中の前後は問わない)
+// LAB-10: エントリー候補には、この確定 5分足で新しく成立したタイミングだけを使う (過去の足の成立は持ち越さない)
+f_lbTim(int kind, int side) =>
+    int r  = -1
+    int n = array.size(lbTevs)
+    if n > 0
+        for i = 0 to n - 1
+            LbTev e = array.get(lbTevs, i)
+            if e.kind == kind and e.side == side and not e.used and e.eBar == bar_index
+                r := i
+    r
+
+// ---- 選択全体 × 方向の候補・接触 (ZCS の f_zsBetter / f_zsBest / f_zsTouch / f_zsContact をペアから選択全体へ一般化) ----
+// 候補 1 個の Zone の数 (AND = 選んだ根拠の数 / OR = 1)
+f_ztK() =>
+    zsAnd ? array.size(zsG) : 1
+
+// AND の探索順: 選んだ根拠の位置 (zsG の添字) を、その根拠の索引の Zone の数が少ない順に (同数は位置の順)
+f_ztOrd() =>
+    int k = array.size(zsG)
+    array<int> ord = array.new_int()
+    array<int> szs = array.new_int()
+    for i = 0 to k - 1
+        ZsIdx xi = f_zsIxOf(array.get(zsG, i))
+        int   sz = array.size(xi.z)
+        int   p  = 0
+        while p < array.size(ord) and array.get(szs, p) <= sz
+            p += 1
+        array.insert(ord, p, i)
+        array.insert(szs, p, sz)
+    ord
+
+// 候補 [cl, ct] (Zone の並び zs = zsG の順) が今の最良より良いか (ZCS の f_zsBetter と同じ規則を k 個へ)。
+//  LONG: 上端が高い → 下端が高い → Zone の ID の並びが辞書順で小さい。SHORT: 下端が低い → 上端が低い → ID の並びが小さい
+f_ztBetter(ZtU u, bool fnd, int cl, int ct, array<LbZone> zs) =>
+    bool r = not fnd
+    if fnd
+        bool same  = ct == u.cT and cl == u.cL
+        bool lowId = false
+        if same
+            int  n   = math.min(array.size(zs), array.size(u.cz))
+            int  i   = 0
+            bool dec = false
+            while not dec and i < n
+                LbZone za = array.get(zs, i)
+                LbZone zb = array.get(u.cz, i)
+                if za.id != zb.id
+                    lowId := za.id < zb.id
+                    dec   := true
+                i += 1
+        if u.d == 1
+            r := ct > u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)
+        else
+            r := cl < u.cL or (cl == u.cL and ct < u.cT) or (same and lowId)
+    r
+
+// 武装の候補 (終値 c の確定時点の Zone。ZCS の f_zsBest の規則): LONG = 候補帯の上端 < c のうち上端が最も高いもの、SHORT = 下端 > c のうち
+//  下端が最も低いもの。通常 FVG は向きと「終値がその FVG の外」(f_zsFvgSide)。見つかれば u.cL / u.cT / u.cz / u.cg に入れて true。
+//  OR: 選んだ根拠ごとに索引を終値の側から価格順にたどる (ZCS と同じ打ち切り: LONG は「下端 + 索引の幅の最大 < 最良の上端」、SHORT は「下端 > 最良の下端」)。
+//  AND: 選んだ全根拠から 1 つずつの組を深さ優先で (Zone の数が少ない根拠から)。各深さの共通区間 [qL, qT] は深くなるほど狭くなるので、
+//  qL > qT・LONG で qL >= c (共通区間の上端が c 未満にならない)・qT < 最良の上端、SHORT で qT <= c・qL > 最良の下端 の枝を打ち切る。
+//  深さ 0 は ZCS と同じ向き・打ち切りで終値の側から、深さ 1 以降は索引の二分探索で [qL − 幅の最大, qT] の範囲だけ
+f_ztBest(ZtU u, int c) =>
+    int  k   = array.size(zsG)
+    bool fnd = false
+    if k > 0 and (not zsAnd or k == 1)
+        for i = 0 to k - 1
+            int   g  = array.get(zsG, i)
+            ZsIdx ix = f_zsIxOf(g)
+            int   no = array.size(ix.z)
+            if no > 0
+                int  j    = u.d == 1 ? f_zsLower(ix, c) - 1 : f_zsLower(ix, c - ix.maxW + 1)
+                bool more = u.d == 1 ? j >= 0 : j < no
+                while more
+                    LbZone z = array.get(ix.z, j)
+                    st.nNode += 1
+                    if fnd and (u.d == 1 ? z.tb + ix.maxW < u.cT : z.tb > u.cL)
+                        more := false
+                    else
+                        if f_zsOk(z, g, u.d) and f_zsFvgSide(z, g, u.d, c) and (u.d == 1 ? z.tt < c : z.tb > c)
+                            array<LbZone> one = array.from(z)
+                            if f_ztBetter(u, fnd, z.tb, z.tt, one)
+                                u.cL := z.tb
+                                u.cT := z.tt
+                                u.cz := one
+                                u.cg := array.from(g)
+                                fnd  := true
+                        j    += u.d == 1 ? -1 : 1
+                        more := u.d == 1 ? j >= 0 : j < no
+    else if k > 1
+        array<int>    ord = f_ztOrd()
+        array<int>    jj  = array.new_int(k, 0)
+        array<int>    iL  = array.new_int(k, 0)
+        array<int>    iT  = array.new_int(k, 0)
+        array<LbZone> zp  = array.new<LbZone>(k, na)
+        ZsIdx i0 = f_zsIxOf(array.get(zsG, array.get(ord, 0)))
+        int   n0 = array.size(i0.z)
+        array.set(jj, 0, u.d == 1 ? f_zsLower(i0, c) - 1 : f_zsLower(i0, c - i0.maxW + 1))
+        int lv = 0
+        while lv >= 0
+            int   pi = array.get(ord, lv)
+            int   g  = array.get(zsG, pi)
+            ZsIdx ix = f_zsIxOf(g)
+            int   j  = array.get(jj, lv)
+            bool  inR = false
+            if lv == 0
+                inR := u.d == 1 ? j >= 0 : j < n0
+                if inR and fnd
+                    LbZone z0 = array.get(ix.z, j)
+                    inR := u.d == 1 ? z0.tb + ix.maxW >= u.cT : z0.tb <= u.cL
+            else
+                inR := j < array.size(ix.z) and array.get(ix.bot, j) <= array.get(iT, lv - 1)
+            if not inR
+                lv -= 1
+            else
+                array.set(jj, lv, lv == 0 and u.d == 1 ? j - 1 : j + 1)
+                LbZone z = array.get(ix.z, j)
+                st.nNode += 1
+                int  qL = lv == 0 ? z.tb : math.max(array.get(iL, lv - 1), z.tb)
+                int  qT = lv == 0 ? z.tt : math.min(array.get(iT, lv - 1), z.tt)
+                bool ok = qL <= qT and f_zsOk(z, g, u.d) and f_zsFvgSide(z, g, u.d, c)
+                if ok
+                    ok := u.d == 1 ? qL < c and (not fnd or qT >= u.cT) : qT > c and (not fnd or qL <= u.cL)
+                if ok
+                    array.set(zp, pi, z)
+                    array.set(iL, lv, qL)
+                    array.set(iT, lv, qT)
+                    if lv == k - 1
+                        if (u.d == 1 ? qT < c : qL > c) and f_ztBetter(u, fnd, qL, qT, zp)
+                            u.cL := qL
+                            u.cT := qT
+                            u.cz := array.copy(zp)
+                            u.cg := array.copy(zsG)
+                            fnd  := true
+                    else
+                        lv += 1
+                        ZsIdx nx = f_zsIxOf(array.get(zsG, array.get(ord, lv)))
+                        array.set(jj, lv, f_zsLower(nx, qL - nx.maxW))
+    fnd
+
+// 確定 5分足 [l, h] に触れた候補 (候補帯 = 共通区間 (AND) / Zone の帯 (OR) が [l, h] と重なる。端点一致を含む) を zsTz / zsTg へ
+//  (候補ごとに f_ztK() 個ずつ、zsG の順)。戻り値 = 候補の数。ZCS の f_zsTouch と同じ判定を選択全体へ (向きの条件は f_zsOk。終値の位置は見ない)
+f_ztTouch(ZtU u, int h, int l) =>
+    array.clear(zsTz)
+    array.clear(zsTg)
+    int k = array.size(zsG)
+    if k > 0 and (not zsAnd or k == 1)
+        for i = 0 to k - 1
+            int   g  = array.get(zsG, i)
+            ZsIdx ix = f_zsIxOf(g)
+            int   m  = array.size(ix.z)
+            if m > 0
+                int j = f_zsLower(ix, l - ix.maxW)
+                while j < m and array.get(ix.bot, j) <= h
+                    LbZone z = array.get(ix.z, j)
+                    st.nNode += 1
+                    if z.tt >= l and f_zsOk(z, g, u.d)
+                        array.push(zsTz, z)
+                        array.push(zsTg, g)
+                    j += 1
+    else if k > 1
+        array<int>    ord = f_ztOrd()
+        array<int>    jj  = array.new_int(k, 0)
+        array<int>    iL  = array.new_int(k, 0)
+        array<int>    iT  = array.new_int(k, 0)
+        array<LbZone> zp  = array.new<LbZone>(k, na)
+        ZsIdx i0 = f_zsIxOf(array.get(zsG, array.get(ord, 0)))
+        array.set(jj, 0, f_zsLower(i0, l - i0.maxW))
+        int lv = 0
+        while lv >= 0
+            int   pi = array.get(ord, lv)
+            int   g  = array.get(zsG, pi)
+            ZsIdx ix = f_zsIxOf(g)
+            int   j  = array.get(jj, lv)
+            int   eT = lv == 0 ? h : math.min(array.get(iT, lv - 1), h)
+            if not (j < array.size(ix.z) and array.get(ix.bot, j) <= eT)
+                lv -= 1
+            else
+                array.set(jj, lv, j + 1)
+                LbZone z = array.get(ix.z, j)
+                st.nNode += 1
+                int qL = lv == 0 ? z.tb : math.max(array.get(iL, lv - 1), z.tb)
+                int qT = lv == 0 ? z.tt : math.min(array.get(iT, lv - 1), z.tt)
+                if qL <= qT and math.max(qL, l) <= math.min(qT, h) and f_zsOk(z, g, u.d)
+                    array.set(zp, pi, z)
+                    array.set(iL, lv, qL)
+                    array.set(iT, lv, qT)
+                    if lv == k - 1
+                        for p = 0 to k - 1
+                            array.push(zsTz, array.get(zp, p))
+                            array.push(zsTg, array.get(zsG, p))
+                    else
+                        lv += 1
+                        ZsIdx nx = f_zsIxOf(array.get(zsG, array.get(ord, lv)))
+                        array.set(jj, lv, f_zsLower(nx, math.max(qL, l) - nx.maxW))
+    int(array.size(zsTz) / f_ztK())
+
+// 候補 t 番目 (Zone の並び zs・根拠 ID gs、1 個 = kk 個) の今の共通区間。[下端, 上端, 状態]: 状態 1 = 有効 / 0 = 候補でない
+//  (Zone の失効・根拠 ID の変化・向き・重なりの消滅) / 2 = ZB の帯が不明
+f_ztBand(array<LbZone> zs, array<int> gs, int t, int kk, int d) =>
+    int  cl  = 0
+    int  ct  = 0
+    bool ma  = false
+    bool ok  = true
+    for j = 0 to kk - 1
+        LbZone z = array.get(zs, t * kk + j)
+        int    g = array.get(gs, t * kk + j)
+        if z.typ == 1 and not array.get(zcMaOk, z.tf)
+            ma := true
+        else if not f_zsOk(z, g, d)
+            ok := false
+        else
+            cl := j == 0 ? z.tb : math.max(cl, z.tb)
+            ct := j == 0 ? z.tt : math.min(ct, z.tt)
+    [cl, ct, ma ? 2 : ok and cl <= ct ? 1 : 0]
+
+// 接触中・離脱 (ZCS の f_zsContact を選択全体 × 方向へ。確定 5分足 k の [l, h] と、足 k の間に有効だった候補 (足 k-1 の処理の後の Zone) で判定)。
+//  (a) 接触中なら、最後に触れた候補のうち今も候補のものの今の帯へ接触の帯を置き直す (どれも残っていなければ前の帯のまま)。
+//  (b) この足が候補帯のどれかに触れた → 接触中 (外側の計時を消し、接触の帯 = 触れた候補帯の範囲)。
+//  (c) 触れていないが接触の帯に掛かっている、または接触の帯の ZB が不明 → 接触中のまま、外側の計時をやり直す。
+//  (d) それ以外 (接触の帯の完全に外側): 帯の端からの距離 >= 離脱幅、または外側が続いている最初の足の time からこの足の time_close まで >= 離脱時間 → 離脱。
+//  (この関数は武装した帯に到達しなかった足で呼ぶ。到達した足は帯 = 武装した候補帯で接触中にする: ZCS の「約定した足」と同じ扱い)
+f_ztContact(ZtU u, int h, int l) =>
+    bool unk = false
+    int  kk  = f_ztK()
+    if u.on
+        int  nk   = int(array.size(u.kz) / kk)
+        bool kept = false
+        int  hb   = 0
+        int  ht   = 0
+        if nk > 0
+            for t = 0 to nk - 1
+                [cl, ct, s] = f_ztBand(u.kz, u.kg, t, kk, u.d)
+                if s == 2
+                    unk := true
+                else if s == 1
+                    hb   := kept ? math.min(hb, cl) : cl
+                    ht   := kept ? math.max(ht, ct) : ct
+                    kept := true
+        if kept
+            u.hb := hb
+            u.ht := ht
+    int n = f_ztTouch(u, h, l)
+    if n > 0
+        int hb2 = 0
+        int ht2 = 0
+        for t = 0 to n - 1
+            [cl, ct, s] = f_ztBand(zsTz, zsTg, t, kk, u.d)
+            hb2 := t == 0 ? cl : math.min(hb2, cl)
+            ht2 := t == 0 ? ct : math.max(ht2, ct)
+        u.on   := true
+        u.outT := na
+        u.hb   := hb2
+        u.ht   := ht2
+        u.kz   := array.copy(zsTz)
+        u.kg   := array.copy(zsTg)
+    else if u.on
+        if unk or (u.ht >= l and u.hb <= h)
+            u.outT := na
+        else
+            int dist = l > u.ht ? l - u.ht : u.hb - h
+            if na(u.outT)
+                u.outT := time
+            if dist >= zcDepT or time_close - u.outT >= zcDepMs
+                u.on   := false
+                u.outT := na
+    true
+
+// 待機を終える (成立・期限切れ・解除・見送り)。成立済みの記憶は全部消す
+f_ztEnd(ZtU u) =>
+    u.w := false
+    for t = 0 to 3
+        array.set(u.wf, t, false)
+        array.set(u.wfB, t, -1)
+    true
+
+// 待機の条件: OR = 選んだタイミングのどれかが成立済み / AND = 選んだ全部が成立済み (選んだものが無ければ成立しない)
+f_ztTimOk(ZtU u) =>
+    bool sel = false
+    bool any = false
+    bool all = true
+    for t = 0 to 3
+        if array.get(ztTs, t)
+            bool f = array.get(u.wf, t)
+            sel := true
+            any := any or f
+            all := all and f
+    ztAndT ? sel and all : any
+
+// 起点の Zone のどれかが失効した (dead) か、根拠 ID が変わった (FVG → iFVG・iFVG の無効化) か
+f_ztGone(ZtU u) =>
+    bool g = false
+    int  n = array.size(u.wz)
+    if n > 0
+        for i = 0 to n - 1
+            LbZone z = array.get(u.wz, i)
+            if z.dead or f_zcGid(z) != array.get(u.wg, i)
+                g := true
+    g
+
+// 見送り (理由の番号 r)
+f_ztSkip(ZtU u, int r) =>
+    f_inc(u.nSk, r, 1)
+    u.why := r == 0 ? "待機中の接触" : r == 1 ? "保有中" : r == 2 ? "両方向同時" : r == 3 ? "上位足フィルター" : r == 4 ? "発注開始前・助走" : "不正足"
+    true
+
+// 注文のコメント: 方向・起点の Zone (根拠名)・帯・接触からの本数・成立したタイミング
+f_ztCmt(ZtU u) =>
+    string s = (u.d == 1 ? "L " : "S ")
+    int n = array.size(u.wg)
+    if n > 0
+        for i = 0 to n - 1
+            s += (i > 0 ? "+" : "") + array.get(ZC_GN, array.get(u.wg, i))
+    s += " " + str.tostring(u.wL * syminfo.mintick, "#.##") + "-" + str.tostring(u.wT * syminfo.mintick, "#.##") + " +" + str.tostring(bar_index - u.wBar)
+    for t = 0 to 3
+        if array.get(u.wf, t)
+            s += " " + (t == 0 ? "TA" : t == 1 ? "TC" : t == 2 ? "TE" : "TD")
+    s
+
+// 確定 5分足 k の処理: (0) タイミング (足 k で新しく成立した合図。Lab の B4) → (1) 約定の確認 → (2) 待機: 足 k の合図を受け付け → 成立なら成行 /
+//  N 本目なら期限切れ → (3) 接触 (足 k-1 の終わりの武装に到達 → 待機の開始) / 接触中・離脱 (足 k-1 の処理の後の Zone) → (4) 足 k の確定情報で
+//  Zone を登録 / 更新 / 失効、ZB の帯 → (5) 起点の Zone が失効した待機を解除 → (6) 武装 (次の足の接触用)
+if hlRun and barstate.isconfirmed
+    if array.size(zcMa) == 0
+        for k = 0 to 1
+            LbZone mz = f_lbNew(1, k, 0, na, na, na, na, na, na)
+            mz.gid := 3 + k
+            array.push(zcMa, mz)
+        for g = 0 to 21
+            array.push(zsIx, ZsIdx.new(array.new_int(0), array.new<LbZone>()))
+        for g = 0 to 25
+            if array.get(zsSelA, g)
+                array.push(zsG, g)
+        if array.size(zsG) > 0
+            for s = 0 to 1
+                if s == 0 ? ztUseL : ztUseS
+                    array.push(ztUs, ZtU.new(s == 0 ? 1 : -1, s == 0 ? "ZCTS-L" : "ZCTS-S", kz = array.new<LbZone>(), kg = array.new_int(),
+                         az = array.new<LbZone>(), ag = array.new_int(), cz = array.new<LbZone>(), cg = array.new_int(), wz = array.new<LbZone>(),
+                         wg = array.new_int(), wf = array.new_bool(4, false), wfB = array.new_int(4, -1), nSk = array.new_int(6, 0)))
+
+    // 不正足 = OHLC のいずれかが na、高値 < max(始値, 終値)、安値 > min(始値, 終値) (ZCR と同じ定義)
+    bool bad = na(open) or na(high) or na(low) or na(close) or high < math.max(open, close) or low > math.min(open, close)
+    int hT = bad ? int(na) : math.round(high  / syminfo.mintick)
+    int lT = bad ? int(na) : math.round(low   / syminfo.mintick)
+    int cT = bad ? int(na) : math.round(close / syminfo.mintick)
+    int nU = array.size(ztUs)
+    st.nNode := 0
+
+    // ---- (0) タイミング: ZoneComboLabXAU の (B4) の写し (選んだものだけ計算)。この足で新しく成立した合図 (Lab の f_lbTim: e.eBar == bar_index) を
+    //      tmNow に (添字 = (種類 − 1) × 2 + (LONG 0 / SHORT 1)。種類 1 TA / 2 TC / 3 TE / 4 TD)。Zone の処理より先 (Zone の失効と同じ足の合図を消さない)
+    // ==== ZCTS timing (begin) ====
+    array<bool> tmNow = array.new_bool(8, false)
+    if cTA
+        if not na(lbFvUp)
+            if bar_index - lbFvUp.fBar > fvLife
+                lbFvUp := na
+        if not na(lbFvDn)
+            if bar_index - lbFvDn.fBar > fvLife
+                lbFvDn := na
+        for d = 0 to 1
+            LbFvg fv = d == 0 ? lbFvUp : lbFvDn
+            if not na(fv)
+                bool absd = fv.dir == 1 ? (close < open and close <= fv.lo) : (close > open and close >= fv.hi)
+                if absd
+                    st.tSeq += 1
+                    st.nTA  += 1
+                    array.push(lbTevs, LbTev.new(st.tSeq, 1, fv.dir == 1 ? -1 : 1, bar_index, false,
+                         "TA FVG吸収 #" + str.tostring(fv.id)))
+                    if d == 0
+                        lbFvUp := na
+                    else
+                        lbFvDn := na
+        bool upF = not na(labH2) and not na(labC1) and not na(labO1) and low > labH2 and labC1 > labO1 and low - labH2 >= fvMinW - EPS
+        bool dnF = not na(labL2) and not na(labC1) and not na(labO1) and high < labL2 and labC1 < labO1 and labL2 - high >= fvMinW - EPS
+        if upF
+            st.fvSeq += 1
+            lbFvUp := LbFvg.new(st.fvSeq, 1, bar_index, labH2, low)
+        if dnF
+            st.fvSeq += 1
+            lbFvDn := LbFvg.new(st.fvSeq, -1, bar_index, high, labL2)
+    if cTC
+        // TC: 計算は LabTimingXAU.tcStep (Lab と同じ。引数の下位足・5分足は取得部で作った ltb.TcLtf / ltb.TcCur、上位足は TcHtf から取り出した 8 値)
+        array<int> tcSigT = ltb.tcStep(tcS, tcCfg, tcQ15, tcQ30, tcQ60, tcQ5, tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)
+        for d = 0 to 1
+            string tcTx = ""
+            for p = 0 to 1
+                int tq = array.get(tcSigT, p * 2 + d)
+                if not na(tq)
+                    tcTx := tcTx + (tcTx == "" ? "" : " / ") + f_tcPName(p) + " " + str.format_time(tq, "HH:mm:ss", syminfo.timezone)
+            if tcTx != ""
+                st.tSeq += 1
+                st.nTC  += 1
+                array.push(lbTevs, LbTev.new(st.tSeq, 2, d == 0 ? -1 : 1, bar_index, false, "TC サッツバンド転換 " + (d == 0 ? "SELL " : "BUY ") + tcTx))
+    if cTE
+        // TE: 短期 DTB (5分 / 15分基準・実体ベース)。足の取り込み → 山・谷の登録 → 各基準 (⓪ 最大離れ幅 → ① 終値の無効化 → ② 反転待ち →
+        //  ③ 接近 → ④ 最低離れ幅)。Zone の到達・待機とは無関係に常時追跡し、検知 (反転の確定) を基準ごとのタイミングにする (この足だけ有効)
+        if array.size(lbDtWs) == 0
+            for k = 0 to 1
+                array.push(lbDtWs, LbDtW.new(array.new_float(), array.new_float(), na))
+        int   dtW  = 2 * tePiv + 1
+        float bTop = math.max(open, close)
+        float bBot = math.min(open, close)
+        for k = 0 to 1
+            int   nt = k == 0 ? time : labTe15t
+            float nh = k == 0 ? bTop : labTe15T
+            float nl = k == 0 ? bBot : labTe15B
+            LbDtW tw = array.get(lbDtWs, k)
+            if not na(nt) and not na(nh) and not na(nl) and (na(tw.lastT) or nt != tw.lastT)
+                tw.lastT := nt
+                array.push(tw.hs, nh)
+                array.push(tw.ls, nl)
+                if array.size(tw.hs) > dtW
+                    array.shift(tw.hs)
+                    array.shift(tw.ls)
+                // LAB-14: 5分基準の途中波 (登録済みの基準) と左側の波判定をこの確定 5分足で更新し、窓と同じ並びで保存する
+                if k == 0
+                    int nb = array.size(lbDts)
+                    if nb > 0
+                        for b = 0 to nb - 1
+                            LbDt gw = array.get(lbDts, b)
+                            if gw.tf == 0
+                                f_teWave(gw, nh, nl, nt, high, low)
+                    if na(lbLw.wX)
+                        lbLw.wUp := true
+                        lbLw.wX  := nh
+                        lbLw.wXT := nt
+                    else
+                        f_teWave(lbLw, nh, nl, nt, high, low)
+                    bool lwCand = lbLw.wXT == nt and not na(lbLw.wOT)
+                    array.push(lbWvH, lwCand and lbLw.wUp)
+                    array.push(lbWvL, lwCand and not lbLw.wUp)
+                    array.push(lbWvO, lbLw.wOX)
+                    array.push(lbWvT, nt)
+                    array.push(lbWkH, high)
+                    array.push(lbWkL, low)
+                    while array.size(lbWvH) > array.size(tw.hs)
+                        array.shift(lbWvH)
+                        array.shift(lbWvL)
+                        array.shift(lbWvO)
+                        array.shift(lbWvT)
+                        array.shift(lbWkH)
+                        array.shift(lbWkL)
+                if array.size(tw.hs) == dtW
+                    float mh   = array.get(tw.hs, tePiv)
+                    float ml   = array.get(tw.ls, tePiv)
+                    bool  isH  = true
+                    bool  isL  = true
+                    float rMin = na
+                    float rMax = na
+                    for j = 0 to dtW - 1
+                        if j < tePiv
+                            isH := isH and mh >= array.get(tw.hs, j)
+                            isL := isL and ml <= array.get(tw.ls, j)
+                        if j > tePiv
+                            isH := isH and mh > array.get(tw.hs, j)
+                            isL := isL and ml < array.get(tw.ls, j)
+                            rMin := na(rMin) ? array.get(tw.ls, j) : math.min(rMin, array.get(tw.ls, j))
+                            rMax := na(rMax) ? array.get(tw.hs, j) : math.max(rMax, array.get(tw.hs, j))
+                    // 15分基準は登録した確定 5分足の実体端も登録時の離れ幅に含める (5分基準では今の足が最後の確認足)
+                    if k == 1
+                        rMin := math.min(rMin, bBot)
+                        rMax := math.max(rMax, bTop)
+                    float dD   = k == 0 ? teD5 : teD15
+                    bool  mxOn = k == 0 ? teMxUse5 : teMxUse15
+                    float mxV  = k == 0 ? teMx5 : teMx15
+                    // LAB-14: 5分基準は中央足の左側の波判定 (保存済み) が真のときだけ登録し、途中波・価格比較を初期化する。
+                    //  初期化の時点で独立した途中波が確定済みなら登録しない
+                    //  LAB-15: 15分基準は登録しない (TE は 5分基準だけで検知する)
+                    bool okH = false
+                    bool okL = false
+                    if k == 0
+                        okH := array.get(lbWvH, tePiv)
+                        okL := array.get(lbWvL, tePiv)
+                    if isH and okH and not (mxOn and mh - rMin > mxV + EPS)
+                        LbDt gh = LbDt.new(k, -1, mh, bar_index, mh - rMin >= dD - EPS)
+                        gh.ext := rMin
+                        if k == 0
+                            gh.preX := array.get(lbWvO, tePiv)
+                            gh.midX := rMin
+                            gh.lwk  := array.get(lbWkH, tePiv)     // LAB-17: 左の山の上ヒゲ先
+                            f_teWaveInit(gh, tw, array.get(lbWvT, tePiv))
+                        if not gh.wEnd
+                            array.push(lbDts, gh)
+                    if isL and okL and not (mxOn and rMax - ml > mxV + EPS)
+                        LbDt gl = LbDt.new(k, 1, ml, bar_index, rMax - ml >= dD - EPS)
+                        gl.ext := rMax
+                        if k == 0
+                            gl.preX := array.get(lbWvO, tePiv)
+                            gl.midX := rMax
+                            gl.lwk  := array.get(lbWkL, tePiv)     // LAB-17: 左の谷の下ヒゲ先
+                            f_teWaveInit(gl, tw, array.get(lbWvT, tePiv))
+                        if not gl.wEnd
+                            array.push(lbDts, gl)
+        bool   teDetL = false
+        bool   teDetS = false
+        int ndt = array.size(lbDts)
+        if ndt > 0
+            for i = ndt - 1 to 0
+                LbDt g = array.get(lbDts, i)
+                if g.aBar < bar_index
+                    bool  top  = g.side == -1
+                    float bB   = g.tf == 0 ? teB5 : teB15
+                    float bD   = g.tf == 0 ? teD5 : teD15
+                    bool  gOn  = g.tf == 0 ? teMxUse5 : teMxUse15
+                    float gMx  = g.tf == 0 ? teMx5 : teMx15
+                    float pApp = top ? bTop : bBot      // 接近 = 同じ側の実体端
+                    float pDst = top ? bBot : bTop      // 離れ幅 = 反対側の実体端
+                    bool  fin  = false
+                    g.ext := top ? math.min(g.ext, pDst) : math.max(g.ext, pDst)
+                    // LAB-17 (DTB-12): 5分基準は左の実体端とヒゲ先を別々に終値で無効化し、両方が無効になったら終了 (実体側だけなら続ける)
+                    bool w5 = g.tf == 0 and not na(g.lwk)
+                    if w5 and g.bOk and (top ? close > g.lvl + bB + EPS : close < g.lvl - bB - EPS)
+                        g.bOk := false
+                    bool invOut = w5 ? (not g.bOk and (top ? close > g.lwk + bB + EPS : close < g.lwk - bB - EPS)) :
+                         (top ? close > g.lvl + bB + EPS : close < g.lvl - bB - EPS)
+                    // ⓪ 最大離れ幅 (無効化・反転・接近より先)
+                    if gOn and (top ? g.lvl - g.ext > gMx + EPS : g.ext - g.lvl > gMx + EPS)
+                        fin := true
+                    // ① 終値による無効化 (H + 接近幅を上回る / L − 接近幅を下回る。LAB-17: 5分基準は実体端・ヒゲ先とも無効で終了)
+                    else if invOut
+                        fin := true
+                    // ①' LAB-14: 5分基準は独立した途中波の確定で終了 (無効化の後・反転待ち / 接近より先)
+                    else if g.tf == 0 and g.wEnd
+                        fin := true
+                    else
+                        bool det = false
+                        bool rev = top ? close < open : close > open
+                        bool b5  = g.tf == 0
+                        // LAB-17 (DTB-13 / DTB-14): 4 組の接近をこの足で判定 (無効化は上で処理済み。有効な左の基準だけ)。反転待ちは接近時に
+                        //  一致した基準に紐づけ、すべて無効になったら取り消す。取り消し後は元の期限 (その足を含む) まで、有効な基準
+                        //  (ヒゲ先) への接近を最低離れ幅の再到達なしで受け付け、接近した足から接近足・期限・反転判定の基準を取り直す
+                        [apB, apW] = f_teApHit(g, pApp, top ? high : low)
+                        bool wasW  = g.waiting
+                        bool reApp = false
+                        if g.waiting and w5 and not ((g.mB and g.bOk) or g.mW)
+                            g.waiting := false
+                            reApp := true
+                            g.raEnd := g.waitEnd
+                        if g.waiting
+                            // ② 反転待ち: 最初の陰線 (陽線) で検知、最後の足を過ぎたら見送り
+                            //  LAB-14 (5分基準): トップは陰線自身を含めて右の山を更新し、陰線の確定時に最低離れ幅を判定 (不足なら終了)。
+                            //  ボトムは陰線の接近足なら、その始値を上回る陽線の終値だけを反転にする (同値・下回る陽線は待機を続ける)
+                            if b5 and top
+                                g.tPk := math.max(g.tPk, bTop)
+                            bool wRev = rev and (not b5 or top or na(g.rvO) or close > g.rvO + EPS)
+                            if wRev
+                                g.waiting := false
+                                if f_teDtNg(g)
+                                    fin := true
+                                else
+                                    det := true
+                            else if bar_index >= g.waitEnd
+                                g.waiting := false
+                        else if (wasW ? reApp : (g.away or (w5 and not na(g.raEnd) and bar_index <= g.raEnd))) and g.cnt < 3 and
+                             (w5 ? (apB or apW) : pApp >= g.lvl - bB - EPS and pApp <= g.lvl + bB + EPS)
+                            // ③ 接近 (2 回目・3 回目): 同じ側の実体端が基準価格 ± 接近幅以内。接近足が陰線 (陽線) ならこの足で検知
+                            //  LAB-14 (5分基準): 接近では数えない (成立で数える)。この足を中央の極値に加える前に、手前と中央の山・谷の価格差
+                            //  (ボトム = 直前の山 − 間の山 / トップ = 間の谷 − 直前の谷) が接近幅を超えた場合だけ反転判定へ (未取得・ちょうどは終了)
+                            float pxD  = top ? g.midX - g.preX : g.preX - g.midX
+                            bool  pxNg = b5 and g.cnt == 1 and (na(pxD) or pxD <= bB + EPS)
+                            if not b5
+                                g.cnt += 1
+                            g.away    := false
+                            g.appBar  := bar_index
+                            g.waitEnd := bar_index + teWait
+                            g.apT     := time
+                            g.mB      := w5 and apB
+                            g.mW      := w5 and apW
+                            g.raEnd   := na
+                            if pxNg
+                                fin := true
+                            else
+                                if b5 and top
+                                    g.tMid := g.midX
+                                    g.tPk  := pApp
+                                if b5 and not top
+                                    g.rvO := close < open ? open : na
+                                if rev and f_teDtNg(g)
+                                    fin := true
+                                else if rev
+                                    det := true
+                                else if teWait > 0
+                                    g.waiting := true
+                        // LAB-14: 5分基準は成立した足でだけ数え、ダブル成立で監視を終了する
+                        if det and b5
+                            g.cnt += 1
+                        fin := fin or (det and b5) or (not g.waiting and g.cnt >= 3)
+                        if det
+                            // 基準ごとに 1 個 (接近足を持つ)。待機ごとの到達足との前後判定と 1 件へのまとめは候補選択・消費で行う
+                            string nm = (top ? "TE トップ " : "TE ボトム ") + (g.tf == 0 ? "5分" : "15分") + (g.cnt == 2 ? "ダブル" : "トリプル") +
+                                 " " + str.tostring(g.lvl, "#.##")
+                            st.tSeq += 1
+                            array.push(lbTevs, LbTev.new(st.tSeq, 3, top ? -1 : 1, bar_index, false, nm, g.appBar))
+                            teDetS := teDetS or top
+                            teDetL := teDetL or not top
+                        // ④ 最低離れ幅 (接近足自身は数えない。次の接近は次の足から)
+                        if not fin and (na(g.appBar) or g.appBar != bar_index) and (top ? pDst <= g.lvl - bD + EPS : pDst >= g.lvl + bD - EPS)
+                            g.away := true
+                    // LAB-14: 5分基準の中央の極値をこの確定足で更新 (価格差の比較より後。監視が続けば今回の接近足も次回の比較に含まれる)
+                    if g.tf == 0 and not fin
+                        g.midX := top ? math.min(g.midX, bBot) : math.max(g.midX, bTop)
+                    if fin
+                        array.remove(lbDts, i)
+        // 成立数は足・方向ごとに 1 件
+        st.nTE += (teDetL ? 1 : 0) + (teDetS ? 1 : 0)
+    if cTD
+        // TD: この確定 5分足の中の 1分合図 (1分足の time_close がこの 5分足の中) をすべて確認し、方向ごとに最新の 1件を代表にする。
+        //  この 5分足だけ有効 (次の足へ持ち越さない)
+        int tdL = na
+        int tdS = na
+        if chart.is_standard and not na(labTdDir) and not na(labTdTc) and not na(labTdSkip)     // 通常ローソク足の 5分チャートだけ (lbRun = 5分足)
+            int ntd = math.min(array.size(labTdDir), array.size(labTdTc), array.size(labTdSkip))
+            if ntd > 0
+                for j = 0 to ntd - 1
+                    int dv = array.get(labTdDir, j)
+                    int tc = array.get(labTdTc, j)
+                    int sk = array.get(labTdSkip, j)
+                    if not na(dv) and not na(tc) and tc > time and tc <= time_close
+                        if dv == 1
+                            tdL := na(tdL) ? tc : math.max(tdL, tc)
+                        else if dv == -1
+                            tdS := na(tdS) ? tc : math.max(tdS, tc)
+                        if not na(sk) and sk != 0                // 1H / 4H 見送り (検証表示の集計だけ。合図は出ない)
+                            st.nTdSkL += sk > 0 ? 1 : 0
+                            st.nTdSkS += sk < 0 ? 1 : 0
+                            st.nTdSkD += math.abs(sk) == 2 ? 1 : 0
+        for d = 0 to 1          // L → S の順に 1 件ずつ
+            int tq = d == 0 ? tdL : tdS
+            if not na(tq)
+                st.tSeq += 1
+                st.nTD  += 1
+                array.push(lbTevs, LbTev.new(st.tSeq, 4, d == 0 ? 1 : -1, bar_index, false, "TD ストキャスMTF " + (d == 0 ? "L " : "S ") +
+                     str.format_time(tq, "HH:mm", syminfo.timezone) + " [" + tdSetTxt + "]"))
+    int ne0 = array.size(lbTevs)
+    if ne0 > 0
+        for i = ne0 - 1 to 0
+            LbTev e = array.get(lbTevs, i)
+            if e.used or bar_index - e.eBar > (e.kind == 1 ? fvAbsLife : 0)
+                array.remove(lbTevs, i)
+    st.maxTevs := math.max(st.maxTevs, array.size(lbTevs))
+    for kd = 1 to 4
+        for s = 0 to 1
+            array.set(tmNow, (kd - 1) * 2 + s, f_lbTim(kd, s == 0 ? 1 : -1) >= 0)
+    // ==== ZCTS timing (end) ====
+
+    // ---- (1) この足で約定したエントリー (表示の件数だけ。同時保有 1 なので 1 足に高々 1 件) -----------------------------------
+    string fid = ""
+    int nCt = strategy.closedtrades
+    if nCt > st.nCt
+        for i = st.nCt to nCt - 1
+            if strategy.closedtrades.entry_bar_index(i) == bar_index
+                fid := strategy.closedtrades.entry_id(i)
+    st.nCt := nCt
+    int nOt = strategy.opentrades
+    if nOt > 0
+        if strategy.opentrades.entry_bar_index(nOt - 1) == bar_index
+            fid := strategy.opentrades.entry_id(nOt - 1)
+    if fid != "" and nU > 0
+        for i = 0 to nU - 1
+            ZtU u = array.get(ztUs, i)
+            if u.id == fid
+                u.nFill += 1
+
+    // ---- (2) 待機: この足の合図 (同じ方向・選んだタイミング) を受け付けて成立済みにする → 条件が揃えば成立、揃わずに N 本目なら期限切れ --------
+    //      接触足 (0 本目) の合図は使わない (待機は (3) で開始するので、開始した足のこの処理には入らない)
+    bool live = time_close >= zcStart and st.nBars >= zcWarm
+    array<bool> sat = array.new_bool(math.max(nU, 1), false)
+    int nSat = 0
+    if nU > 0
+        for i = 0 to nU - 1
+            ZtU u = array.get(ztUs, i)
+            if u.w
+                int sd = u.d == 1 ? 0 : 1
+                for t = 0 to 3
+                    if array.get(ztTs, t) and array.get(tmNow, t * 2 + sd) and not array.get(u.wf, t)
+                        array.set(u.wf, t, true)
+                        array.set(u.wfB, t, bar_index - u.wBar)
+                if f_ztTimOk(u)
+                    array.set(sat, i, true)
+                    nSat += 1
+                else if bar_index - u.wBar >= ztN
+                    u.nExp += 1
+                    f_ztEnd(u)
+        // 成立した待機は発注するかどうかに関係なく終了 (1 待機 1 発注・後で遅れて入らない)。LONG と SHORT が同じ足で成立したら両方見送り
+        for i = 0 to nU - 1
+            if array.get(sat, i)
+                ZtU u = array.get(ztUs, i)
+                u.nSat += 1
+                int r = nSat > 1 ? 2 : bad ? 5 : not live ? 4 : strategy.position_size != 0 ? 1 : not f_zsFbOk(u.d) ? 3 : -1
+                if r >= 0
+                    f_ztSkip(u, r)
+                else
+                    strategy.entry(u.id, u.d == 1 ? strategy.long : strategy.short, comment = f_ztCmt(u))
+                    strategy.exit("X" + u.id, from_entry = u.id, profit = zsXT, loss = zsXT, comment_profit = "TP", comment_loss = "SL")
+                    u.nOrd += 1
+                    u.why  := ""
+                f_ztEnd(u)
+
+    // ---- (3) 接触: 足 k-1 の終わりに武装した候補帯に到達 (LONG 安値 <= 上端 / SHORT 高値 >= 下端。ギャップを含む) → 接触中 (帯 = 武装した候補帯) と
+    //      待機の開始 (待機中なら見送り理由「待機中の接触」に数えるだけで延長も置換もしない)。到達しなければ ZCS の接触中・離脱 (f_ztContact)。不正足は外側の計時をやり直すだけ
+    if nU > 0
+        for i = 0 to nU - 1
+            ZtU u = array.get(ztUs, i)
+            if bad
+                u.outT := na
+            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL)
+                u.nCt  += 1
+                u.on   := true
+                u.outT := na
+                u.hb   := u.aL
+                u.ht   := u.aT
+                u.kz   := array.copy(u.az)
+                u.kg   := array.copy(u.ag)
+                if u.w
+                    f_ztSkip(u, 0)
+                else
+                    u.w     := true
+                    u.wBar  := bar_index
+                    u.wTime := time
+                    u.wL    := u.aL
+                    u.wT    := u.aT
+                    u.wz    := array.copy(u.az)
+                    u.wg    := array.copy(u.ag)
+                    u.nWait += 1
+            else
+                f_ztContact(u, hT, lT)
+            u.arm := false
+
+    // ---- (4) この足の確定情報で Zone を登録 / 更新 / 失効、ZB の帯と索引 (ZCS の (3) のブロックそのまま。中の「(3)」は ZCS の番号) ----
+    if not bad
+        // ---- (3) この足の確定情報で Zone を登録 / 更新 / 失効 (ZCR-9 と同じブロック)。ZB の帯はこの足の確定時点の EMA -----------
+        array.clear(lbDeadNow)
+        // ==== LAB register (begin) — ZoneComboLabXAU.pine (B1) と同一 ====
+        // ZA: 新しい ID = 前回届いた ID と違う (未固定が残っていれば固定)。同じ ID は形成中に上下限を更新し、形成中フラグ 0 で固定
+        array<float> fU = array.from(f1u, f2u, f3u)
+        array<float> fL = array.from(f1l, f2l, f3l)
+        array<int>   fI = array.from(f1i, f2i, f3i)
+        array<int>   fA = array.from(f1a, f2a, f3a)
+        for k = 0 to 2
+            int   aid = array.get(fI, k)
+            float u   = array.get(fU, k)
+            float l   = array.get(fL, k)
+            if f_zaUse(k) and not na(aid) and not na(u) and not na(l)
+                bool forming = array.get(fA, k) == 1
+                int  last    = array.get(lbAccLast, k)
+                if na(last) or aid != last
+                    array.set(lbAccLast, k, aid)
+                    int na0 = array.size(lbAccs)
+                    if na0 > 0
+                        for i = na0 - 1 to 0
+                            LbAcc q = array.get(lbAccs, i)
+                            if q.tf == k
+                                f_lbAccFix(q)
+                                array.remove(lbAccs, i)
+                    LbAcc b = LbAcc.new(k, aid, u, l)
+                    if forming
+                        array.push(lbAccs, b)
+                    else
+                        f_lbAccFix(b)
+                else
+                    int na1 = array.size(lbAccs)
+                    if na1 > 0
+                        for i = na1 - 1 to 0
+                            LbAcc q = array.get(lbAccs, i)
+                            if q.tf == k and q.aid == aid
+                                q.up := u
+                                q.lo := l
+                                if not forming
+                                    f_lbAccFix(q)
+                                    array.remove(lbAccs, i)
+        // ZC: 新しい Pivot (時刻キーが前回と違う) はすべて登録。統合距離以内で連鎖する既存の水平線 Zone があればまとめる (f_swAdd)
+        array<float> pH  = array.from(s1h, s2h, s3h, s4h)
+        array<int>   pHt = array.from(s1ht, s2ht, s3ht, s4ht)
+        array<float> pL  = array.from(s1l, s2l, s3l, s4l)
+        array<int>   pLt = array.from(s1lt, s2lt, s3lt, s4lt)
+        for k = 0 to 3
+            if f_zcUse(k)
+                for s = 0 to 1
+                    float pv = s == 0 ? array.get(pH, k) : array.get(pL, k)
+                    int   pt = s == 0 ? array.get(pHt, k) : array.get(pLt, k)
+                    int   lt = s == 0 ? array.get(lbPivLastH, k) : array.get(lbPivLastL, k)
+                    if not na(pt) and not na(pv) and (na(lt) or pt != lt)
+                        if s == 0
+                            array.set(lbPivLastH, k, pt)
+                        else
+                            array.set(lbPivLastL, k, pt)
+                        int sub = s == 0 ? 1 : -1
+                        f_swAdd(k, sub, pv, pt)
+        // ZD: 外部 POC (MtfPocFeedXAU) の受信。この 5分足に届いている確定済み上位足の出力を読み、正常な値で中心が前回の有効値から
+        //  変わったら、同じ時間足の旧 POC を無効化して新 POC を登録する (時間足ごとに最新の確定 POC 1 つだけが有効。旧 POC は Zone の一覧・
+        //  表示・TP 候補から外し、旧 POC を含む待機は (B3) で解除。時刻の更新だけでは何もしない。前と同じ価格に戻った場合も新 POC として採用)。
+        //  状態: 0 検知 OFF / 1 正常 / 2 計算不能 (時刻 < 0) / 3 履歴不足 (時刻 na) / 8 外部側 OFF (時刻 0) / 9 未接続・誤接続
+        //  (protocol ≠ 10001、時刻が時刻として不自然、正常なのに上下限が na / 上限 <= 下限)。8 / 9 は新規発注を止める (close で代用しない)
+        bool zdProtoOK = not na(zdProto) and zdProto == 10001
+        bool zdBad = false
+        array<float> dL = array.from(zdL1, zdL2, zdL3, zdL4)
+        array<float> dU = array.from(zdU1, zdU2, zdU3, zdU4)
+        array<float> dT = array.from(zdT1, zdT2, zdT3, zdT4)
+        for k = 0 to 3
+            int stt = 0
+            if f_zdUse(k)
+                float tt = array.get(dT, k)
+                float lo = array.get(dL, k)
+                float up = array.get(dU, k)
+                if not zdProtoOK
+                    stt := 9
+                else if na(tt)
+                    stt := 3
+                else if tt == 0
+                    stt := 8
+                else if math.abs(tt) < 1e11 or math.abs(tt) >= time or tt != math.round(tt)
+                    stt := 9
+                else if tt < 0
+                    stt := 2
+                else if na(lo) or na(up)
+                    stt := 9
+                else if up <= lo
+                    stt := 9
+                else
+                    stt := 1
+                    float pc = (lo + up) / 2.0
+                    float lp = array.get(lbPocLast, k)
+                    if na(lp) or pc != lp
+                        array.set(lbPocLast, k, pc)
+                        LbZone oz = array.get(lbPocCur, k)
+                        if not na(oz)
+                            f_lbRemoveS(oz)
+                            if dsZone
+                                f_dsDel(oz, false)
+                            oz.dead := true
+                            array.push(lbDeadNow, oz.id)
+                        LbZone nzp = f_lbNew(3, k, 0, pc, pc - zHalf, pc + zHalf, lo, up, int(tt))
+                        f_lbAdd(nzp)
+                        array.set(lbPocCur, k, nzp)
+            array.set(lbZdStat, k, stt)
+            if stt == 8 or stt == 9
+                zdBad := true
+        // ZE: 外部 LongFibWave (13 系列) の受信。4時間足・日足それぞれ最新の 1 波だけ (0.236 / 0.382 / 0.5 / 0.618 の 4 Zone)。
+        //  状態: 0 OFF / 1 有効な波 / 2 波なし・初期化待ち / 3 保留中 / 8 外部側の計算 OFF / 9 未接続・誤接続 (protocol ≠ 20001、状態・波 ID・
+        //  更新確定時刻が不自然、有効なのに起点・終点・方向が不正、無効なのに起点・終点・方向がある)。9 だけ新規発注を止める (close で代用しない)。
+        //  8 (外部側の計算 OFF) は 2 / 3 と同じ正常な無効状態 (その時間足の Zone と待機を外すだけ)。
+        //  有効な波の起点・終点・方向・波 ID のどれかが変わったら旧 4 Zone を外して (待機も解除) 新しい 4 Zone を登録 (同じなら何もしない)。
+        //  波なし・保留中・外部 OFF ではその時間足の Zone を外す。誤接続では Zone を保つ。ZE 検知 OFF では何もしない
+        bool zeProtoOK = not na(zeProto) and zeProto == 20001
+        bool zeBad = false
+        array<float> eO = array.from(ze4O, zeDO)
+        array<float> eE = array.from(ze4E, zeDE)
+        array<float> eD = array.from(ze4D, zeDD)
+        array<float> eI = array.from(ze4I, zeDI)
+        array<float> eS = array.from(ze4S, zeDS)
+        array<float> eT = array.from(ze4T, zeDT)
+        for k = 0 to 1
+            int stt = 0
+            if f_zeUse(k)
+                float fo = array.get(eO, k)
+                float fe = array.get(eE, k)
+                float fd = array.get(eD, k)
+                float fi = array.get(eI, k)
+                float fs = array.get(eS, k)
+                float ft = array.get(eT, k)
+                if not zeProtoOK
+                    stt := 9
+                else if na(fs) or na(fi) or na(ft) or na(fd)
+                    stt := 9
+                else if fs != math.round(fs) or fs < 0 or fs > 3 or fi != math.round(fi) or fi < 0
+                    stt := 9
+                else if math.abs(ft) < 1e11 or ft > time_close or ft != math.round(ft)
+                    stt := 9
+                else if fs == 3
+                    stt := na(fo) or na(fe) ? 9 : fo == fe or not (fd == 1 or fd == -1) ? 9 : 1
+                else
+                    stt := not na(fo) or not na(fe) or fd != 0 ? 9 : fs == 0 ? 8 : fs == 1 ? 2 : 3
+                if stt == 1
+                    if not f_zeSame(k, fo, fe, fd, fi)
+                        f_zeClear(k)
+                        f_zeSet(k, fo, fe, fd, fi, ft)
+                else if stt == 2 or stt == 3 or stt == 8
+                    f_zeClear(k)
+                    array.set(lbZeLast, k * 5 + 4, stt)
+            array.set(lbZeStat, k, stt)
+            if stt == 9
+                zeBad := true
+        // ZF: 新しい上位足 (キー = 形成足の時刻): 既存 FVG / iFVG を確定終値で判定 → 新しい FVG を登録
+        array<int>   gK = array.from(g1k, g2k, g3k, g4k)
+        array<float> gC = array.from(g1c, g2c, g3c, g4c)
+        array<int>   gD = array.from(g1d, g2d, g3d, g4d)
+        array<float> gT = array.from(g1t, g2t, g3t, g4t)
+        array<float> gB = array.from(g1b, g2b, g3b, g4b)
+        for k = 0 to 3
+            int key = array.get(gK, k)
+            int lk  = array.get(lbFvgLast, k)
+            if f_zfUse(k) and not na(key) and (na(lk) or key != lk)
+                array.set(lbFvgLast, k, key)
+                float hc = array.get(gC, k)
+                int nf = array.size(lbFvgs)
+                if nf > 0 and not na(hc)
+                    for i = nf - 1 to 0
+                        LbZone z = array.get(lbFvgs, i)
+                        if z.tf == k and z.key < key
+                            if not z.inv
+                                if (z.sub == 1 and hc < z.bot) or (z.sub == -1 and hc > z.top)
+                                    z.inv := true
+                                    st.nIfvg += 1
+                                    if dsZone
+                                        f_dsRename(z)
+                            else if (z.sub == 1 and hc > z.top) or (z.sub == -1 and hc < z.bot)
+                                z.dead := true
+                                st.nFvgDead += 1
+                                f_lbRemove(z)
+                                array.push(lbDeadNow, z.id)
+                                if dsZone
+                                    f_dsDel(z, true)
+                int   gd = array.get(gD, k)
+                float gt = array.get(gT, k)
+                float gb = array.get(gB, k)
+                if not na(gd) and gd != 0 and not na(gt) and not na(gb)
+                    f_lbAdd(f_lbNew(4, k, gd, (gt + gb) / 2.0, gb, gt, na, na, key))
+        // ZG: ダブル / トリプル トップ・ボトム (1H / 4H / D の検知器の検知イベント = 反転足の確定で発動。接触・Pivot の登録だけでは作らない)。
+        //  根拠 = 時間足 + 基準 ID で 1 回だけ (ダブルで発動した基準のトリプル・消えた基準の後の検知では作らない)。基準価格・幅・期限は発動時に固定。
+        //  期限: 検知足 = 0 本目、その時間足の確定足の bar_index − 検知足 ≥ 本数で消す。逆行: 検知結果を受け取った確定 5分足 (発動した足) から実体端で判定
+        //  (処理順: ZG の登録・期限 → 逆行による消滅 → (B2) 接触・(B3) 待機・(B6) 候補。発動した足で消えた Zone は接触・SL / TP 候補に残らない)
+        array<string> zgPk = array.from(zgPk1, zgPk4, zgPkD)
+        for k = 0 to 2
+            [zlt, zrec] = f_zgParse(array.get(zgPk, k), array.get(lbZgLast, k), time_close)
+            array.set(lbZgLast, k, zlt)
+            int nr = int(array.size(zrec) / 6)
+            if nr > 0
+                for r = 0 to nr - 1
+                    int ro  = r * 6
+                    int rbi = int(array.get(zrec, ro + 1))
+                    if array.get(zrec, ro) == 0
+                        int nzg = array.size(lbZgZ)
+                        if f_zgExpOn(k) and nzg > 0
+                            for i = nzg - 1 to 0
+                                LbZone z = array.get(lbZgZ, i)
+                                if z.tf == k and rbi - int(z.infoB) >= f_zgExpN(k)
+                                    f_zgKill(i)
+                    else
+                        int   zid  = int(array.get(zrec, ro + 2))
+                        int   zsd  = int(array.get(zrec, ro + 3))
+                        float zcnt = array.get(zrec, ro + 4)
+                        float zp   = array.get(zrec, ro + 5)
+                        int   ukey = zid * 3 + k
+                        if not array.includes(lbZgUsed, ukey) and not na(zp)
+                            array.push(lbZgUsed, ukey)
+                            if f_zgUse(k) or f_zgShow(k)
+                                // sub: 1 トップ (抵抗) / -1 ボトム (支持)。infoA = 回数 (2 ダブル / 3 トリプル)、infoB = 検知足の bar_index、key = 基準 ID
+                                LbZone zz = f_lbNew(6, k, zsd == -1 ? 1 : -1, zp, zp - zgHalf, zp + zgHalf, zcnt, rbi, zid)
+                                zz.zgUse  := f_zgUse(k)
+                                zz.zgShow := f_zgShow(k)
+                                if zz.zgUse
+                                    f_lbAdd(zz)
+                                else if dsZone and zz.zgShow
+                                    f_dsAdd(zz)
+                                array.push(lbZgZ, zz)
+        int nzg2 = array.size(lbZgZ)
+        if nzg2 > 0
+            for i = nzg2 - 1 to 0
+                LbZone z = array.get(lbZgZ, i)
+                if z.sub == 1 ? math.max(open, close) > z.ctr + zgRev + EPS : math.min(open, close) < z.ctr - zgRev - EPS
+                    f_zgKill(i)
+        // ==== LAB register (end) ====
+        float v1 = na
+        if not na(zbMa1)
+            st.ma1N += 1
+            if st.ma1N > zbWarm1
+                v1 := zbMa1
+        f_zcMaSet(0, zbUse1, v1)
+        f_zcMaSet(1, zbUse2, zbMa2)
+        f_zsMaIdx()
+
+    // ---- (5) 起点の Zone が失効した (dead) / 根拠 ID が変わった待機を解除 (Lab の待機 lbCws の「Zone の dead で解除」と同じ考え。
+    //      この足の合図は (2) で先に処理済み。この足で始まった待機も対象) ------------------------------------------------
+    if not bad and nU > 0
+        for i = 0 to nU - 1
+            ZtU u = array.get(ztUs, i)
+            if u.w and f_ztGone(u)
+                u.nRel += 1
+                f_ztEnd(u)
+
+    // ---- (6) 武装 (次の足の接触用)。接触中でない方向だけ。候補は (4) の後の Zone と、この足の終値 --------------------------------
+    if nU > 0
+        for i = 0 to nU - 1
+            ZtU u = array.get(ztUs, i)
+            if not bad and not u.on
+                if f_ztBest(u, cT)
+                    u.arm := true
+                    u.aL  := u.cL
+                    u.aT  := u.cT
+                    u.az  := array.copy(u.cz)
+                    u.ag  := array.copy(u.cg)
+    st.maxNode := math.max(st.maxNode, st.nNode)
+    st.nBad  += bad ? 1 : 0
+    st.nBars += 1
+// ==== ZCTS Logic (end) =======================================================
+
+// ---- 診断の表 (売買には影響しない)。件数はチャートに読み込まれた足だけの診断値 (Deep Backtesting の取引一覧・成績とは範囲が違う) ----------
+var table ztTbl = na
+f_zsCell(table t, int r, string k, string v) =>
+    table.cell(t, 0, r, k, text_size = size.small, bgcolor = color.new(color.gray, 85), text_halign = text.align_left)
+    table.cell(t, 1, r, v, text_size = size.small, bgcolor = color.new(color.gray, 92), text_halign = text.align_left)
+
+f_ztTimNames() =>
+    string s = ""
+    s += cTA ? "FVG吸収 " : ""
+    s += cTC ? "サッツバンド " : ""
+    s += cTE ? "ダブルトップ/ボトム " : ""
+    s += cTD ? "ストキャス " : ""
+    s
+
+f_ztWaitTxt(ZtU u) =>
+    string s = "待機なし"
+    if u.w
+        s := "待機中: 接触 " + str.format_time(u.wTime, "yyyy-MM-dd HH:mm", syminfo.timezone) + " (" + str.tostring(bar_index - u.wBar) + " / " +
+             str.tostring(ztN) + " 本目) 帯 " + str.tostring(u.wL * syminfo.mintick, "#.##") + "-" + str.tostring(u.wT * syminfo.mintick, "#.##") + " |"
+        for t = 0 to 3
+            if array.get(ztTs, t)
+                string nm = t == 0 ? "FVG吸収" : t == 1 ? "サッツバンド" : t == 2 ? "DT/DB" : "ストキャス"
+                s += " " + nm + (array.get(u.wf, t) ? " 成立済み (" + str.tostring(array.get(u.wfB, t)) + " 本目)" : " 未成立")
+    s
+
+f_ztCnt(ZtU u) =>
+    "接触 " + str.tostring(u.nCt) + " / 待機開始 " + str.tostring(u.nWait) + " / 期限切れ " + str.tostring(u.nExp) + " / Zone 失効で解除 " +
+         str.tostring(u.nRel) + " / 条件成立 " + str.tostring(u.nSat) + " / 発注 " + str.tostring(u.nOrd) + " / 約定 " + str.tostring(u.nFill)
+
+f_ztSkTxt(ZtU u) =>
+    "待機中の接触 " + str.tostring(array.get(u.nSk, 0)) + " / 保有中 " + str.tostring(array.get(u.nSk, 1)) + " / 両方向同時 " +
+         str.tostring(array.get(u.nSk, 2)) + " / フィルター " + str.tostring(array.get(u.nSk, 3)) + " / 開始前・助走 " + str.tostring(array.get(u.nSk, 4)) +
+         " / 不正足 " + str.tostring(array.get(u.nSk, 5)) + (u.why == "" ? "" : " (最後: " + u.why + ")")
+
+if barstate.islast
+    if not na(ztTbl)
+        table.delete(ztTbl)
+    ztTbl := table.new(position.top_right, 2, 14, border_width = 1)
+    if not hlRun
+        f_zsCell(ztTbl, 0, "ZCTS-XAU", "停止: 5分の標準チャートで使用 (現在 " + timeframe.period + (chart.is_standard ? "" : " 非標準") + ")")
+    else
+        string zn = ""
+        int nG = array.size(zsG)
+        if nG > 0
+            for i = 0 to nG - 1
+                zn += (i > 0 ? " " : "") + array.get(ZC_GN, array.get(zsG, i))
+        string tn = f_ztTimNames()
+        f_zsCell(ztTbl, 0, "Zone 条件", array.size(zsG) == 0 ? "なし (Zone を選んでください。何もしない)" :
+             zn + " [" + (array.size(zsG) == 1 ? "単独" : zsComb) + "]")
+        f_zsCell(ztTbl, 1, "タイミング", (tn == "" ? "なし (発注しない) " : tn + "[" + cTim + "] ") + "/ 特殊波形: 未実装")
+        f_zsCell(ztTbl, 2, "方向 / 待機 N / SL・TP", (ztUseL ? "LONG " : "") + (ztUseS ? "SHORT " : "") + "/ N = " + str.tostring(ztN) +
+             " 本 / ± " + str.tostring(zsX) + " ドル (約定価格から)")
+        int nU2 = array.size(ztUs)
+        if nU2 > 0
+            for i = 0 to nU2 - 1
+                ZtU u = array.get(ztUs, i)
+                string dn = u.d == 1 ? "LONG" : "SHORT"
+                f_zsCell(ztTbl, 3 + i * 3, dn + " 待機", f_ztWaitTxt(u) + (u.on ? " / 接触中 (離脱待ち)" : ""))
+                f_zsCell(ztTbl, 4 + i * 3, dn + " 件数", f_ztCnt(u))
+                f_zsCell(ztTbl, 5 + i * 3, dn + " 見送り", f_ztSkTxt(u))
+        string fb = not fbUse ? "OFF" : fbTf + ": " + (na(fbBand) ? "取得できない (発注しない)" : fbBand == 1 ? "青 (LONG のみ)" : fbBand == -1 ? "赤 (SHORT のみ)" : "フラット (" + fbFlat + ")")
+        f_zsCell(ztTbl, 9, "上位足フィルター", fb)
+        f_zsCell(ztTbl, 10, "合図の数 (全足)", "FVG吸収 " + str.tostring(st.nTA) + " / サッツバンド " + str.tostring(st.nTC) + " / DT/DB " + str.tostring(st.nTE) +
+             " / ストキャス " + str.tostring(st.nTD))
+        string zes = not zeUse ? "使わない" : "4H " + str.tostring(array.get(lbZeStat, 0)) + " / D " + str.tostring(array.get(lbZeStat, 1)) +
+             (array.get(lbZeStat, 0) == 9 or array.get(lbZeStat, 1) == 9 ? " (9 = 未接続・誤接続。13 項目を確認)" : "")
+        f_zsCell(ztTbl, 11, "ZE 接続 / ZD POC (状態)", zes + " / ZD " + str.tostring(array.get(lbZdStat, 0)) + " " + str.tostring(array.get(lbZdStat, 1)) + " " +
+             str.tostring(array.get(lbZdStat, 2)) + " " + str.tostring(array.get(lbZdStat, 3)) + " / 探索 最大 " + str.tostring(st.maxNode) + " Zone/足")
+        f_zsCell(ztTbl, 12, "読み込んだ足", str.tostring(st.nBars) + " 本 (" + str.format_time(time, "yyyy-MM-dd", syminfo.timezone) + " まで。不正足 " + str.tostring(st.nBad) + ")")
+        f_zsCell(ztTbl, 13, "注意", "この表の件数はチャートに読み込まれた足だけの診断値。Deep Backtesting の取引一覧・成績とは対象期間が違う (成績はストラテジーテスターで見る)")
+
+plot(array.size(ztUs) > 0 and array.get(ztUs, 0).w ? 1 : 0, "待機中 (1 本目の方向)", display = display.data_window)
+plot(array.size(ztUs) > 1 and array.get(ztUs, 1).w ? 1 : 0, "待機中 (2 本目の方向)", display = display.data_window)
+plot(fbBand, "上位足の帯 (1 青 / -1 赤 / 0 フラット)", display = display.data_window)
