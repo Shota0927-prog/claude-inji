@@ -7,7 +7,8 @@ Runs the translated "ZSX Logic" f_zxOut (tests/zsx_sim.py's zsx_env) on hand-mad
   * a fib merged with other kinds still sets its flag; up + down fibs in one band set both; several fibs of one direction -> 1
   * bands without a fib, and grey (gone) bands, set neither
   * the drawing side reads 11 numbers per band and draws at most one arrow per direction per band (static check)
-PINE_NOT_VERIFIED: the labels themselves (position, size, colour, the 500 label limit) are only checked statically.
+PINE_NOT_VERIFIED: the arrow lines themselves (vertical line with an arrow head from the band edge, colour, width, the 500
+line limit) are only checked statically.
 """
 import os
 import re
@@ -62,19 +63,25 @@ def main():
 
     # static checks of the drawing side
     src = open(os.path.join(ROOT, "ZoneSyncXAU.pine"), encoding="utf-8").read()
-    draw = src[src.index("var array<label> zxArrows"):src.index("// 06. 診断")]
+    draw = src[src.index("var array<box>   zxBoxes"):src.index("// 06. 診断")]
     check("S 描画側: 1 帯 11 個で読む (/ 11、* 11)。旧い 9 の読み方が残っていない",
           "array.size(zxGf) / 11" in draw and draw.count("i * 11") == 2 and "/ 9)" not in draw and "i * 9" not in draw)
-    check("S 描画側: 矢印は帯ごとに ↑ 1 つ (o + 9) と ↓ 1 つ (o + 10) まで、灰色の帯には描かない",
-          draw.count('"↑"') == 1 and draw.count('"↓"') == 1 and "o + 4) != 1" in draw)
-    check("S 描画側: 描き直しのたびに前の矢印を全部消してから描く (古い矢印が残らない・重複しない)",
-          re.search(r"for l in zxArrows\s+label\.delete\(l\)", draw) is not None and "array.clear(zxArrows)" in draw)
-    check("S 描画側: ラベルは全体 500 まで (名称を先に描き、矢印は残りの枠だけ。省略数を数える)",
-          "500 - array.size(zxLabels)" in draw and "zxArrSkip += 1" in draw and "max_labels_count = 500" in src)
-    check("S ↑ は帯の上端に下向きの吹き出し (本体は上端より上)、↓ は下端に上向きの吹き出し (本体は下端より下)、背景は透明",
-          re.search(r'top, "↑".*?style = label\.style_label_down', draw, re.S) is not None
-          and re.search(r'bot, "↓".*?style = label\.style_label_up', draw, re.S) is not None
-          and draw.count("color.new(color.white, 100)") == 2)
+    check("S 描画側: 矢印は帯ごとに上昇 1 本 (o + 9) と下降 1 本 (o + 10) まで、灰色の帯には描かない。旧い文字の矢印 (ラベル) は無い",
+          draw.count("line.new(") == 2 and "o + 9) == 1" in draw and "o + 10) == 1" in draw and "o + 4) != 1" in draw
+          and '"↑"' not in draw and '"↓"' not in draw)
+    check("S 描画側: 描き直しのたびに前の矢印の線を全部消してから描く (古い矢印が残らない・重複しない)",
+          re.search(r"for a in zxArrows\s+line\.delete\(a\)", draw) is not None and "array.clear(zxArrows)" in draw
+          and "var array<line>  zxArrows" in draw)
+    check("S 線は全体 500 まで (max_lines_count = 500。超えた分は描かずに数える)",
+          draw.count("array.size(zxArrows) < 500") == 2 and "zxArrSkip += 1" in draw and "max_lines_count = 500" in src)
+    m_up = re.search(r"line\.new\(ax, top, ax, top \+ zxFibLen,.*?color = zxFibUpC, style = line\.style_arrow_right, width = zxFibW\)", draw, re.S)
+    m_dn = re.search(r"line\.new\(ax, bot, ax, bot - zxFibLen,.*?color = zxFibDnC, style = line\.style_arrow_right, width = zxFibW\)", draw, re.S)
+    check("S 上昇 = 始点 (ax, top) → 終点 (ax, top + 長さ)、下降 = 始点 (ax, bot) → 終点 (ax, bot − 長さ)。始点と終点の横位置は同じ (垂直)、"
+          "終点側に矢じり (style_arrow_right)、太さ・長さ・色は設定", m_up is not None and m_dn is not None and "int   ax  = time + zxStep" in draw)
+    check("S 横位置は名称ラベル (time + 3 本) の左隣 (time + 1 本)。帯の箱は extend.right なので根元は帯の辺に接する",
+          "label.new(time + 3 * zxStep" in draw and "extend = extend.right" in draw)
+    check("S 設定: 矢印の長さ ($) と線の太さ",
+          'zxFibLen = input.float(' in src and 'zxFibW   = input.int(' in src)
     check("S 初期色 上昇 = 緑 / 下降 = 赤",
           'input.color(color.green, "上昇' in src and 'input.color(color.red, "下降' in src)
     check("S 計算側 (ZSX Logic) で変えたのは f_zxOut の出力だけ (f_zeSet は typ 5 / sub = int(d) のまま)",
