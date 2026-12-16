@@ -1,4 +1,4 @@
-"""ZCTS-1 checks — ZoneConfluenceTimingStrategyXAU.pine.   PYTHONDONTWRITEBYTECODE=1 python3 tests/zcts_sim.py [random-seeds]
+"""ZCTS-1..3 checks — ZoneConfluenceTimingStrategyXAU.pine (+ LabTimingXAU.pine tcStepC).   PYTHONDONTWRITEBYTECODE=1 python3 tests/zcts_sim.py [random-seeds]
 
 Runs the "ZCTS Logic" section of the strategy itself (plus the "ZCS Select" section), translated mechanically to Python by
 tests/acc_pine.py (unchanged), on synthetic confirmed 5m bars, against a small broker model (tests/zcs_sim.py's TVBroker + market
@@ -21,7 +21,15 @@ is set from the bar's `sig`); that sub-block is checked against the Lab text byt
   ZA. ZCTS-2: ZA 2H / 8H / 12H = evidence IDs 26..28 (static: requests / UDT / ID tables; N fixed cases; equal to 8c942f6 with them OFF;
      the same registration rule as 1H / 4H / D; an unconfirmed HTF bar changes nothing before it is confirmed)
   K. causality: a run on the first half == the first half of the full run; fills only at the next bar's open
-  X. mutations of the logic that the checks must catch
+  W / W-C / W-K. ZCTS-3: execution on 15s / 30s / 1m chart bars. 1-minute charts are made by splitting 5-minute bars along the broker's path
+     (open -> nearer extreme -> other extreme -> close). W = fixed cases (1分単独 / 5分単独 / 1分→5分 / AND with TE / deadline in 5-minute bars /
+     contact-bar signals / warm-up in 5-minute bars / both directions / data anomaly / invalid bar / ZCTS-1b with 5-minute contacts / zones equal
+     to the 5-minute chart), W-C = random 1-minute charts vs the oracle (contacts on chart bars or on 5-minute bars), W-K = the 5-minute chart
+     equals dd5aaa1 (all setups), TA / TE / TD on a 1-minute chart equal dd5aaa1 on the 5-minute chart, causality on 1-minute bars
+  L. the library's tcStepC (LabTimingXAU.pine's TC section translated): == tcStep on 5-minute bars; per chart bar (15s / 30s / 1m / 5m) == the
+     standalone models (tests/sss_sim.py); single / sequences (order, reverse, same time, the wait limit exactly / over); unselected timeframes
+  IMG. the circled-image frame (IMAGE_CASES, empty until the image and its data are given; `--image` prints the lines / TC / times)
+  X. mutations of the logic (and of the library's tcStepC) that the checks must catch
 
 Evidence class: PINE_NOT_VERIFIED (no TradingView compiler / broker here; request.* / library semantics are not reproduced).
 """
@@ -45,6 +53,7 @@ DOC = os.path.join(ROOT, "ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md")
 LB, LE = "// ==== ZCTS Logic (begin) ", "// ==== ZCTS Logic (end) "
 SB, SE = "// ==== ZCS Select (begin) ", "// ==== ZCS Select (end) "
 TB, TE_ = "    // ==== ZCTS timing (begin) ====", "    // ==== ZCTS timing (end) ===="
+CB, CE = "    // ==== ZCTS tc (begin) ====", "    // ==== ZCTS tc (end) ===="       # ZCTS-3: the per-chart-bar TC (library tcStepC; given as input tcNow)
 M1, M5 = 60_000, 300_000
 T0 = zr.T0
 MT = 0.01
@@ -71,6 +80,10 @@ def between(t, a, b):
 
 def logic_text(src, with_timing=False):
     lg = between(src, LB, LE)
+    if CB in lg:
+        i = lg.index(CB)
+        j = lg.index(CE, i) + len(CE)
+        lg = lg[:i] + lg[j:]
     if not with_timing:
         i = lg.index(TB)
         j = lg.index(TE_, i) + len(TE_)
@@ -133,8 +146,22 @@ def ucount(u):
     return dict(ct=u.nCt, wait=u.nWait, exp=u.nExp, rel=u.nRel, sat=u.nSat, ord=u.nOrd, fill=u.nFill, badon=u.nBadOn, sk=tuple(u.nSk))
 
 
+def tc_uses5(inp):
+    """Python mirror of LabTimingXAU f_tcNeed(3): TC uses the 5-minute timeframe anywhere (fixed selection / HTF switch columns)"""
+    if inp.get("tcHtfOn"):
+        return any(inp.get(f"tcx{pn}{bi}{dd}3") and inp.get("tcPatA" if pn == "A" else "tcPatB") for pn in "AB" for bi in range(3) for dd in "SB")
+    return bool((inp.get("tcPatA") and inp.get("tcU300")) or (inp.get("tcPatB") and inp.get("tcUB300")))
+
+
+def fine_of(inp):
+    """ZCTS-3 ztFine: TC only and TC never uses 5 minutes -> contacts on chart bars"""
+    return bool(inp["cTC"] and not inp["cTA"] and not inp["cTE"] and not inp["cTD"] and not tc_uses5(inp))
+
+
 class Runner:
-    """bars: dicts t, tc, o, h, l, c, feeds by name, m1 / m5, fb, sig (set of (kind, side))."""
+    """bars = chart bars: dicts t, tc, o, h, l, c, fb, sig (set of (kind, side); on a chart bar only TC is read, with the time tcT.get(side, t)).
+    ZCTS-3: d5 (default True) = the chart bar closes the 5-minute bar b5 (default the bar itself = a 5-minute chart); the 5-minute bar holds the
+    feeds by name, m1 / m5, and its sig (TA / TE / TD; for the old source also TC)."""
 
     def __init__(self, zones, comb="OR", tims=("TC",), tim="OR", ov=None, src=None, feeds_all=False, with_timing=False):
         s = src if src is not None else read(PINE)
@@ -169,7 +196,10 @@ class Runner:
                    strategy__opentrades__entry_id=lambda i: br.trade["id"], strategy__opentrades__entry_bar_index=lambda i: br.trade["bar"],
                    strategy__closedtrades__entry_id=lambda i: br.closed[i]["id"], strategy__closedtrades__entry_bar_index=lambda i: br.closed[i]["bar"],
                    fbFlatBoth=inp["fbFlat"] == "両方向を許可", fbBand=None, labTe15T=None, labTe15B=None, labTe15t=None,
-                   labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="")
+                   labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="", ztFine=fine_of(inp),
+                   strategy__opentrades__entry_time=lambda i: self.t_of[br.trade["bar"]],
+                   str__format_time=lambda t, f, tz: __import__("datetime").datetime.fromtimestamp(t / 1000, tz=__import__("datetime").timezone.utc)
+                   .strftime(f.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d").replace("HH", "%H").replace("mm", "%M").replace("ss", "%S")))
         scratch = dict(env)
         exec(compile(ap.Translator().translate(ap.logical_lines(between(s, SB, SE))), "<sel>", "exec"), scratch)
         self.need = {k: scratch.get(k, False) for k in GATE}       # (an old version has no zaUse4..6)
@@ -182,22 +212,34 @@ class Runner:
         self.chk_n = self.chk_bad = self.anom = 0
         self.tm_hist = []
         self.prev = []
+        self.t_of = []
+        self.d5_idx = []
 
     def step(self, b):
         self.bi += 1
         e, br = self.env, self.broker
         o, h, l, c = b["o"], b["h"], b["l"], b["c"]
+        self.t_of.append(b["t"])
         if not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
             br.run_bar(self.bi, tk(o), tk(h), tk(l), tk(c))
-        e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=self.bi, barstate__isconfirmed=True, open=o, high=h, low=l, close=c,
-                 zbMa1=b.get("m1"), zbMa2=b.get("m5"), fbBand=b.get("fb"),
+        d5 = b.get("d5", True)
+        b5 = b.get("b5", b) if d5 else {}
+        tc_chart = b.get("tc", b["t"] + M5)
+        e.update(time=b["t"], time_close=tc_chart, bar_index=self.bi, barstate__isconfirmed=True, open=o, high=h, low=l, close=c,
+                 zbMa1=b5.get("m1"), zbMa2=b5.get("m5"), fbBand=b.get("fb"), d5=d5,
+                 b5t=b5.get("t"), b5tc=b5.get("tc", b5["t"] + M5) if d5 else None, b5o=b5.get("o"), b5h=b5.get("h"), b5l=b5.get("l"), b5c=b5.get("c"),
                  strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
-        if self.with_timing:
-            p1 = self.prev[-1] if self.prev else None
-            p2 = self.prev[-2] if len(self.prev) > 1 else None
+        sigc = b.get("sig") or set()
+        tct = b.get("tcT") or {}
+        e["tcNow"] = [tct.get(1, b["t"]) if ("TC", 1) in sigc else None, tct.get(-1, b["t"]) if ("TC", -1) in sigc else None]
+        e["tcEdge"] = [tc_chart if ("TCE", 1) in sigc else None, tc_chart if ("TCE", -1) in sigc else None]     # mid STB at the chart close
+        p1 = self.prev[-1] if self.prev else None
+        p2 = self.prev[-2] if len(self.prev) > 1 else None
+        if d5:
             e.update(labC1=p1["c"] if p1 else None, labO1=p1["o"] if p1 else None, labH2=p2["h"] if p2 else None, labL2=p2["l"] if p2 else None)
-        else:
-            e["tmNow"] = tm_of(b.get("sig"))
+        if not self.with_timing:
+            e["tmNow"] = tm_of(b5.get("sig")) if d5 else [False] * 8
+        b = b5 if d5 else {}
         for f in zr.FEEDS:
             if f not in zs.ZE_SRC:
                 e[f] = None if not f.startswith("zgPk") else ""
@@ -217,10 +259,13 @@ class Runner:
         br.bar = self.bi
         exec(self.code, e)
         e["__first__"] = False
-        self.prev.append(b)
+        if d5:
+            self.prev.append(b5)
+            self.d5_idx.append(self.bi)
         self.hist.append({u.d: ustate(u) for u in e["ztUs"]})
         self.zone_hist.append(self.zones())
-        if not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
+        o, h, l, c = b5.get("o"), b5.get("h"), b5.get("l"), b5.get("c")
+        if d5 and not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
             want = [False] * len(e["ztBadG"])     # the precheck (f_ztFeedChk at the start of the bar) == the states the copied register block set on this bar
             for k in range(4):
                 want[9 + k] = e["lbZdStat"][k] in (8, 9)
@@ -311,15 +356,20 @@ def bad_gids(bar, G, t, tc):
     return out
 
 
-def oracle(bars, prm, snaps, zones, comb, tims, tim):
+def oracle(bars, prm, snaps, zones, comb, tims, tim, fine=None):
+    """bars = chart bars (see Runner; a 5-minute chart when no bar has d5). snaps[k5] = the zones after the k5-th 5-minute bar.
+    ZCTS-3 (from the spec): every chart bar: TC of the chart bar is accepted; on the chart bar closing a 5-minute bar (d5) also TA / TE / TD of
+    that 5-minute bar, the N-th 5-minute bar expiry, the zone update, the release and (not fine) the contact / arming on the 5-minute bar;
+    fine (TC only, no 5 minutes) = contacts / arming on every chart bar with its high / low / close. N counts 5-minute bars."""
     br = MBroker()
+    fine = fine_of(prm) if fine is None else fine
     half, warm1 = prm["zHalf"], prm["zbWarm1"]
     dep_t, dep_ms, xt, N = ticks(prm["zcDepW"]), prm["zcDepMin"] * M1, ticks(prm["zsX"]), prm["ztN"]
     G = sorted(GI[z] for z in zones)
     AND = comb == "AND" and len(G) > 1
     use_ma = (3 in G, 4 in G)
     dirs = ([1] if prm["ztUseL"] else []) + ([-1] if prm["ztUseS"] else []) if G else []
-    U = {d: dict(on=False, hb=None, ht=None, outT=None, keys=[], arm=None, w=None,
+    U = {d: dict(on=False, hb=None, ht=None, outT=None, keys=[], arm=None, w=None, w5=False,
                  n=dict(ct=0, wait=0, exp=0, rel=0, sat=0, ord=0, fill=0, badon=0), sk=[0] * 7) for d in dirs}
     badG = set()
     ma = [None, None]
@@ -359,34 +409,45 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
     def anybad(gs):
         return any(g in badG for g in gs)
 
+    def invalid(o, h, l, c):
+        return o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)
+
     for k, bar in enumerate(bars):
         o, h, l, c = bar["o"], bar["h"], bar["l"], bar["c"]
-        bad = o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)
-        if not bad:
+        badC = invalid(o, h, l, c)
+        if not badC:
             br.run_bar(k, tk(o), tk(h), tk(l), tk(c))
         br.bar = k
         t, tc = bar["t"], bar.get("tc", bar["t"] + M5)
+        d5 = bar.get("d5", True)
+        b5 = bar.get("b5", bar) if d5 else None
+        k5 = nbars                     # the 5-minute bar containing this chart bar (being processed when d5)
+        bad5 = d5 and invalid(b5["o"], b5["h"], b5["l"], b5["c"])
+        if d5:
+            t5, tc5 = b5["t"], b5.get("tc", b5["t"] + M5)
         for tr in br.trades_all():
             if tr["bar"] == k:
                 U[tr["d"]]["n"]["fill"] += 1
-        # evidence IDs unusable on this bar (data anomaly of the selected ZD / ZE timeframes; from the spec, independent of the strategy)
-        if not bad:
-            badG = bad_gids(bar, G, t, tc)
-        w0 = {d: U[d]["w"] is not None for d in dirs}
-        # (2) waits
-        sig = bar.get("sig") or set()
+        # evidence IDs unusable (data anomaly of the selected ZD / ZE timeframes), decided on the 5-minute bars
+        if d5 and not bad5:
+            badG = bad_gids(b5, G, t5, tc5)
+        w0 = {d: (U[d]["w"] is not None) if fine else U[d]["w5"] for d in dirs}
+        # (2) waits: TC of this chart bar, TA / TE / TD of the 5-minute bar closing now
+        sigc = bar.get("sig") or set()
+        sig5 = (b5.get("sig") or set()) if d5 else set()
         sats = []
         for d in dirs:
             u = U[d]
             w = u["w"]
             if w:
+                last = d5 and k5 - w["bar"] >= N
                 for kind in tims:
-                    if (kind, d) in sig:
+                    if ((kind, d) in sigc or (last and ("TCE", d) in sigc)) if kind == "TC" else (kind, d) in sig5:
                         w["f"].add(kind)
                 ok = (len(tims) > 0 and all(x in w["f"] for x in tims)) if tim == "AND" else any(x in w["f"] for x in tims)
                 if ok:
                     sats.append(d)
-                elif k - w["bar"] >= N:
+                elif d5 and k5 - w["bar"] >= N:
                     u["n"]["exp"] += 1
                     u["w"] = None
         live = tc >= prm["zcStart"] and nbars >= prm["zcWarm"]
@@ -397,7 +458,7 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
             fb_ok = not prm["fbUse"] or (fbv is not None and (fbv == d or (fbv == 0 and prm["fbFlat"] == "両方向を許可")))
             if len(sats) > 1:
                 skip(u, 2)
-            elif bad:
+            elif badC or bad5:
                 skip(u, 5)
             elif anybad(g for _, g in u["w"]["zs"]):
                 skip(u, 6)
@@ -413,65 +474,72 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
                 br.exit("X" + oid, from_entry=oid, profit=xt, loss=xt)
                 u["n"]["ord"] += 1
             u["w"] = None
-        # (3) contact (zones valid during this bar)
-        zp = zset(zprev)
-        byid = {z["id"]: z for z in zp}
-        for d in dirs:
-            u = U[d]
-            if bad:
-                u["outT"] = None
-            elif u["arm"] is not None and (tk(l) <= u["arm"][1] if d == 1 else tk(h) >= u["arm"][0]) and not anybad(u["arm"][3]):
-                a = u["arm"]
-                u["n"]["ct"] += 1
-                u.update(on=True, outT=None, hb=a[0], ht=a[1], keys=[(a[2], a[3])])
-                if u["w"] is not None or w0[d]:
-                    skip(u, 0)
-                else:
-                    u["w"] = dict(bar=k, band=(a[0], a[1]), zs=list(zip(a[2], a[3])), f=set())
-                    u["n"]["wait"] += 1
+        # (3) contact (zones valid during this bar): fine = this chart bar, else the 5-minute bar closing now
+        cnow = fine or d5
+        if cnow:
+            cbad = badC if fine else bad5
+            if fine:
+                hh, ll, ct0, ct1 = h, l, t, tc
             else:
-                if u["arm"] is not None and (tk(l) <= u["arm"][1] if d == 1 else tk(h) >= u["arm"][0]):
-                    skip(u, 6)            # reached an armed band whose evidence is unusable on this bar: no contact lock, no wait
-                unk = False
-                if u["on"]:
-                    hull = None
-                    allbad = len(u["keys"]) > 0
-                    for ids, gs in u["keys"]:
-                        allbad = allbad and all(g in badG for g in gs)
-                        if anybad(gs):
-                            continue              # a candidate with unusable evidence is not a candidate this bar
-                        if any(i in (1, 2) and ma[i - 1] is None for i in ids):
-                            unk = True
-                            continue
-                        zz = [byid.get(i) for i in ids]
-                        if all(z is not None and elig(z, g, d) for z, g in zip(zz, gs)):
-                            cl, ct = max(z["tb"] for z in zz), min(z["tt"] for z in zz)
-                            if cl <= ct:
-                                hull = (cl, ct) if hull is None else (min(hull[0], cl), max(hull[1], ct))
-                    if hull is not None:
-                        u["hb"], u["ht"] = hull
-                    elif allbad:
-                        u.update(on=False, outT=None)     # the lock came only from unusable evidence
-                        u["n"]["badon"] += 1
-                hT, lT = tk(h), tk(l)
-                touched = [x for x in tuples(zp, d, lambda z, g: g not in badG) if x[0] <= hT and x[1] >= lT]
-                if touched:
-                    u.update(on=True, outT=None, hb=min(x[0] for x in touched), ht=max(x[1] for x in touched), keys=[(x[2], x[3]) for x in touched])
-                elif u["on"]:
-                    if unk or (u["ht"] >= lT and u["hb"] <= hT):
-                        u["outT"] = None
+                hh, ll, ct0, ct1 = b5["h"], b5["l"], t5, tc5
+            zp = zset(zprev)
+            byid = {z["id"]: z for z in zp}
+            for d in dirs:
+                u = U[d]
+                if cbad:
+                    u["outT"] = None
+                elif u["arm"] is not None and (tk(ll) <= u["arm"][1] if d == 1 else tk(hh) >= u["arm"][0]) and not anybad(u["arm"][3]):
+                    a = u["arm"]
+                    u["n"]["ct"] += 1
+                    u.update(on=True, outT=None, hb=a[0], ht=a[1], keys=[(a[2], a[3])])
+                    if u["w"] is not None or w0[d]:
+                        skip(u, 0)
                     else:
-                        dist = lT - u["ht"] if lT > u["ht"] else u["hb"] - hT
-                        if u["outT"] is None:
-                            u["outT"] = t
-                        if dist >= dep_t or tc - u["outT"] >= dep_ms:
-                            COVER["dep"] = COVER.get("dep", 0) + 1
-                            u.update(on=False, outT=None)
-            u["arm"] = None
-        # (4) zones after this bar
-        if not bad:
-            zprev = snaps[k]
-            m1 = bar.get("m1") if use_ma[0] else None
+                        u["w"] = dict(bar=k5, band=(a[0], a[1]), zs=list(zip(a[2], a[3])), f=set())
+                        u["n"]["wait"] += 1
+                else:
+                    if u["arm"] is not None and (tk(ll) <= u["arm"][1] if d == 1 else tk(hh) >= u["arm"][0]):
+                        skip(u, 6)            # reached an armed band whose evidence is unusable on this bar: no contact lock, no wait
+                    unk = False
+                    if u["on"]:
+                        hull = None
+                        allbad = len(u["keys"]) > 0
+                        for ids, gs in u["keys"]:
+                            allbad = allbad and all(g in badG for g in gs)
+                            if anybad(gs):
+                                continue              # a candidate with unusable evidence is not a candidate this bar
+                            if any(i in (1, 2) and ma[i - 1] is None for i in ids):
+                                unk = True
+                                continue
+                            zz = [byid.get(i) for i in ids]
+                            if all(z is not None and elig(z, g, d) for z, g in zip(zz, gs)):
+                                cl, ct = max(z["tb"] for z in zz), min(z["tt"] for z in zz)
+                                if cl <= ct:
+                                    hull = (cl, ct) if hull is None else (min(hull[0], cl), max(hull[1], ct))
+                        if hull is not None:
+                            u["hb"], u["ht"] = hull
+                        elif allbad:
+                            u.update(on=False, outT=None)     # the lock came only from unusable evidence
+                            u["n"]["badon"] += 1
+                    hT, lT = tk(hh), tk(ll)
+                    touched = [x for x in tuples(zp, d, lambda z, g: g not in badG) if x[0] <= hT and x[1] >= lT]
+                    if touched:
+                        u.update(on=True, outT=None, hb=min(x[0] for x in touched), ht=max(x[1] for x in touched), keys=[(x[2], x[3]) for x in touched])
+                    elif u["on"]:
+                        if unk or (u["ht"] >= lT and u["hb"] <= hT):
+                            u["outT"] = None
+                        else:
+                            dist = lT - u["ht"] if lT > u["ht"] else u["hb"] - hT
+                            if u["outT"] is None:
+                                u["outT"] = ct0
+                            if dist >= dep_t or ct1 - u["outT"] >= dep_ms:
+                                COVER["dep"] = COVER.get("dep", 0) + 1
+                                u.update(on=False, outT=None)
+                u["arm"] = None
+        # (4) zones after the 5-minute bar
+        if d5 and not bad5:
+            zprev = snaps[k5]
+            m1 = b5.get("m1") if use_ma[0] else None
             v1 = None
             if m1 is not None:
                 ma1n += 1
@@ -480,33 +548,37 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim):
             if use_ma[0]:
                 ma[0] = None if v1 is None else (tk(v1 - half), tk(v1 + half))
             if use_ma[1]:
-                m5 = bar.get("m5")
+                m5 = b5.get("m5")
                 ma[1] = None if m5 is None else (tk(m5 - half), tk(m5 + half))
         zc_ = zset(zprev)
         byc = {z["id"]: z for z in zc_}
         # (5) release a wait whose zone died / changed its evidence ID (ZB zones never die)
-        if not bad:
+        if d5 and not bad5:
             for d in dirs:
                 w = U[d]["w"]
                 if w and any(i not in (1, 2) and (byc.get(i) is None or qgid(byc[i]) != g) for i, g in w["zs"]):
                     U[d]["n"]["rel"] += 1
                     U[d]["w"] = None
-        # (6) arm
-        cT = None if bad else tk(c)
-        for d in dirs:
-            u = U[d]
-            if not bad and not u["on"]:
-                def side_ok(z, g):
-                    return not (15 <= g <= 18) or (cT > z["tt"] if d == 1 else cT < z["tb"])
-                cs = [x for x in tuples(zc_, d, side_ok) if not anybad(x[3])]
-                if d == 1:
-                    cs = [x for x in cs if x[1] < cT]
-                    best = max(cs, key=lambda x: (x[1], x[0], tuple(-i for i in x[2]))) if cs else None
-                else:
-                    cs = [x for x in cs if x[0] > cT]
-                    best = min(cs, key=lambda x: (x[0], x[1], x[2])) if cs else None
-                u["arm"] = best
-        nbars += 1
+        # (6) arm (fine: this chart bar's close / else the 5-minute close)
+        if cnow:
+            cT = None if cbad else tk(c if fine else b5["c"])
+            for d in dirs:
+                u = U[d]
+                if not cbad and not u["on"]:
+                    def side_ok(z, g):
+                        return not (15 <= g <= 18) or (cT > z["tt"] if d == 1 else cT < z["tb"])
+                    cs = [x for x in tuples(zc_, d, side_ok) if not anybad(x[3])]
+                    if d == 1:
+                        cs = [x for x in cs if x[1] < cT]
+                        best = max(cs, key=lambda x: (x[1], x[0], tuple(-i for i in x[2]))) if cs else None
+                    else:
+                        cs = [x for x in cs if x[0] > cT]
+                        best = min(cs, key=lambda x: (x[0], x[1], x[2])) if cs else None
+                    u["arm"] = best
+        if d5:
+            nbars += 1
+            for d in dirs:
+                U[d]["w5"] = U[d]["w"] is not None
         hist.append({d: (U[d]["on"], U[d]["hb"], U[d]["ht"], U[d]["arm"] is not None, U[d]["arm"][0] if U[d]["arm"] else None,
                          U[d]["arm"][1] if U[d]["arm"] else None, U[d]["w"] is not None, U[d]["w"]["bar"] if U[d]["w"] else None,
                          tuple(x for x in KINDS if U[d]["w"] and x in U[d]["w"]["f"])) for d in dirs})
@@ -746,8 +818,9 @@ def fixed_suite(src=None):
        f"{r.hist[:3]} {r.trades()} {det}")
     lg = r.mkts()
     ex = [x for x in r.broker.log if x[0] == "exit"]
-    ck("F1 注文: 成行 (strategy.entry に limit なし)・ID ZCTS-L・コメントに方向・起点の根拠・帯・接触からの本数・成立したタイミング。SL / TP = profit = loss = 1500 ティック",
-       lg and lg[0][1] == 5 and lg[0][2] == "ZCTS-L" and lg[0][4] == "L ZC-D 4298-4302 +3 TC" and ex and ex[0][4:6] == (1500, 1500), f"{lg} {ex}")
+    ck("F1 注文: 成行 (strategy.entry に limit なし)・ID ZCTS-L・コメントに方向・起点の根拠・帯・接触からの本数・成立したタイミング・条件の成立時刻 (ZCTS-3)。"
+       "SL / TP = profit = loss = 1500 ティック",
+       lg and lg[0][1] == 5 and lg[0][2] == "ZCTS-L" and lg[0][4] == "L ZC-D 4298-4302 +3 TC 成立 01:25:00" and ex and ex[0][4:6] == (1500, 1500), f"{lg} {ex}")
     # F2 AND of 2 (ZC-D x ZC-W, common 4299..4302): armed at 4302 (the common top), contact, TC -> order
     b2 = rows_bars([UP, TOUCH, UP, (4308, 4309, 4307, 4308)], BASE, sig={3: [L("TC")]})
     r = run(["ZC-D", "ZC-W"], b2, "AND")
@@ -1204,12 +1277,771 @@ def timing_smoke():
           and sum(row[4] + row[5] for row in tmh) == n_te, f"TA {n_ta} TE {n_te} {kinds}")
 
 
+
+# ----------------------------------------------------------------------------------------------------------------
+# ZCTS-3: execution on 15s / 30s / 1m chart bars (TC per chart bar; 5-minute basis kept)
+NEW_BASE = "dd5aaa1"        # the version before ZCTS-3 (5-minute chart only)
+TC1 = dict(tcHtfOn=False, tcPatA=True, tcU15=False, tcU30=False, tcU60=True, tcU300=False, tcPatB=False)     # TC 1分 単独 (fixed)
+TC5 = dict(tcHtfOn=False, tcPatA=True, tcU15=False, tcU30=False, tcU60=False, tcU300=True, tcPatB=False)     # TC 5分 単独
+TC15 = dict(tcHtfOn=False, tcPatA=True, tcU15=True, tcU30=False, tcU60=True, tcU300=True, tcPatB=False)      # TC 15秒→1分→5分
+
+
+def split5(b):
+    """5 one-minute (o, h, l, c) of a 5-minute bar along the broker's path (open -> the extreme nearer the open -> the other -> close; the high
+    first when |h - o| < |l - o|, as tests/zcs_sim.py's TVBroker), so a 1-minute run sees the same price path. An invalid bar: 5 copies."""
+    o, h, l, c = b["o"], b["h"], b["l"], b["c"]
+    if o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c):
+        return [(o, h, l, c)] * 5
+    near, far = (h, l) if (h - o) < (o - l) else (l, h)
+    p = [o, near, round((near + far) / 2, 2), far, round((far + c) / 2, 2), c]
+    return [(p[i], max(p[i], p[i + 1]), min(p[i], p[i + 1]), p[i + 1]) for i in range(5)]
+
+
+def to_1m(bars5, m1rows=None, tc1=None):
+    """1-minute chart bars of 5-minute bars (d5 on the 5th with b5 = the 5-minute bar; fb copied). m1rows = {(k5, j): (o, h, l, c)} replaces
+    one-minute bars and the 5-minute bar's o / h / l / c are re-aggregated from its one-minute bars. tc1 = {(k5, j): [side, ...]} TC on 1m bars."""
+    out = []
+    for k5, b in enumerate(bars5):
+        rows = split5(b)
+        if m1rows:
+            rows = [m1rows.get((k5, j), r) for j, r in enumerate(rows)]
+            if any((k5, j) in m1rows for j in range(5)):
+                b["o"], b["c"] = rows[0][0], rows[-1][3]
+                b["h"], b["l"] = max(r[1] for r in rows), min(r[2] for r in rows)
+        for j, (o, h, l, c) in enumerate(rows):
+            t = b["t"] + j * M1
+            cb = dict(t=t, tc=t + M1, o=o, h=h, l=l, c=c, d5=j == 4, fb=b.get("fb"), k5=k5, j=j,
+                      sig={("TC", d) for d in ((tc1 or {}).get((k5, j), ()))})
+            if j == 4:
+                cb["b5"] = b
+            out.append(cb)
+    return out
+
+
+def m1_rows_bars(rows5, feeds0, m1rows=None, tc1=None, sig5=None, start=4310.0, feeds=None, extra=None):
+    """rows_bars (5-minute bar 0 = flat at start carrying feeds0) split into 1-minute chart bars"""
+    b5 = rows_bars(rows5, feeds0, start=start, feeds=feeds, sig=sig5, extra=extra)
+    return b5, to_1m(b5, m1rows, tc1)
+
+
+def m1_trades(r):
+    """trades of a 1-minute run with the bars mapped to 5-minute bars (entry bar // 5, exit bar // 5)"""
+    return [(a, d, px, bar // 5, xpx, None if xb is None else xb // 5, why) for (a, d, px, bar, xpx, xb, why) in r.trades()]
+
+
+def zcts3_cases(src=None):
+    res = []
+
+    def ck(name, ok, det=""):
+        res.append((name, bool(ok), det))
+
+    def run(zones, bars, comb="OR", tims=("TC",), tim="OR", ov=None, s_=None, **kw):
+        return Runner(zones, comb, tims, tim, ov, src=s_ if s_ is not None else src, **kw).run(bars)
+
+    def orc1(r, b1, b5, zones, comb="OR", tims=("TC",), tim="OR"):
+        return compare(r, oracle(b1, prm_of(r), zs.zcr_snaps(b5, r.need, prm_of(r)), zones, comb, tims, tim))
+
+    def tm(i):
+        return zr.T0 + i * M1
+
+    L, S = 1, -1
+    TOUCH1 = (4308, 4308.5, 4301.5, 4305)           # a 1-minute bar touching ZC-D's top 4302
+    rows = [UP] * 10
+    # W1 TC 1分 単独 (fine): contact on the 1-minute bar (2, 1) = 11:00 + 11 min, TC on (2, 2) (not a 5-minute boundary) -> order at its close,
+    #    filled at the open of (2, 3)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    r = run(["ZC-D"], b1, ov=TC1)
+    ok, det = orc1(r, b1, b5, ["ZC-D"])
+    u = r.u(1)
+    tr = r.trades()
+    ck("W1 1分単独 (TC 1分だけ = 細かい接触): 1分足 11 本目 (5分境界でない) の安値 4301.5 で接触 → 次の 1分足 (12 本目) の確定で TC 成立 → その確定で成行 → "
+       "13 本目の始値で約定 (成立 00:12 → 発注 00:13 → 約定 00:13)。5分足の確定を待たない。オラクルと一致",
+       r["ztFine"] and len(tr) == 1 and tr[0][3] == 13 and r.mkts()[0][1] == 12 and u.wTime == tm(11) and u.rCt == tm(11) and u.rSg == tm(12)
+       and u.rPr == tm(12) and u.rOd == tm(13) and u.rFl == tm(13) and ok, f"{tr} {r.mkts()} {u.rCt} {u.rSg} {u.rOd} {u.rFl} {det}")
+    # W2 signals before the contact and on the contact 1-minute bar are not used; a signal later in the same 5-minute bar is
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 0): [L], (2, 1): [L]})
+    r2 = run(["ZC-D"], b1, ov=TC1)
+    ok2, det2 = orc1(r2, b1, b5, ["ZC-D"])
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 4): [L]})
+    r3 = run(["ZC-D"], b1, ov=TC1)
+    ck("W2 接触前 (1分足 10 本目) と接触した 1分足 (11 本目) の TC は使わない (発注なし)。接触した 5分足の中でも、接触の後の 1分足 (14 本目 = その 5分足の最後) の TC は使う",
+       not r2.mkts() and r2.u(1).nWait == 1 and ok2 and len(r3.mkts()) == 1 and r3.mkts()[0][1] == 14, f"{r2.mkts()} {r3.mkts()} {det2}")
+    # W3 the wait counts 5-minute bars: contact in the 5-minute bar 2 (0th) -> valid through the close of the 5-minute bar 8 (N = 6)
+    res3 = {}
+    for nm, pos in (("8分後", (3, 4)), ("期限の 5分足の最後の 1分足", (8, 4)), ("期限の次の 1分足", (9, 0))):
+        b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={pos: [L]})
+        rr = run(["ZC-D"], b1, ov=TC1)
+        res3[nm] = (len(rr.mkts()), rr.u(1).nExp, orc1(rr, b1, b5, ["ZC-D"])[0])
+    ck("W3 待機 N = 6 は 5分足 6 本 (1分チャートでも 6 分にしない): 接触 (5分足 2 の中の 1分足) から 8 分後の TC も有効、期限の 5分足 (8) の最後の 1分足 (00:44) の TC も有効 "
+       "(期限ちょうど = 受付が先)、次の 1分足 (00:45) は期限切れの後で無効",
+       res3 == {"8分後": (1, 0, True), "期限の 5分足の最後の 1分足": (1, 0, True), "期限の次の 1分足": (0, 1, True)}, str(res3))
+    # W4 TC 5分 単独 on a 1-minute chart (5-minute contacts): the 5-minute start signal of the bar 3 (at 00:15, delivered on its first 1-minute
+    #    bar) -> order at 00:16, filled at 00:16 (the old 5-minute chart: in the 5-minute bar 3 -> filled at 00:20 = 5 minutes later)
+    rows4 = [UP, TOUCH, UP, UP, UP, UP]
+    b5, b1 = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(3, 0): [L]})
+    r4 = run(["ZC-D"], b1, ov=TC5)
+    ok4, det4 = orc1(r4, b1, b5, ["ZC-D"])
+    b5o = rows_bars(rows4, zr.zc(2, 1, 4300.0), sig={3: [("TC", L)]})
+    old = OLD_SRC()
+    r4o = run(["ZC-D"], b5o, ov=TC5, s_=old) if old else None
+    ck("W4 5分単独 (TC 5分だけ、1分チャート): 接触は確定 5分足 (5分足 2)。5分足 3 の開始判定 (00:15) は最初の 1分足の確定で処理 → 00:16 に発注 → 00:16 の 1分足の始値で約定。"
+       "旧版 (dd5aaa1、5分チャート) は 5分足 3 の確定まで待ち 00:20 に約定 (さらに 5 分待っていた)",
+       not r4["ztFine"] and len(r4.trades()) == 1 and r4.trades()[0][3] == 16 and r4.u(1).rFl == tm(16) and r4.u(1).rSg == tm(15) and ok4
+       and r4o is not None and r4o.trades()[0][3] == 4 and b5o[4]["t"] == tm(20), f"{r4.trades()} {r4o.trades() if r4o else None} {det4}")
+    # W5 TC 1分→5分 (5-minute contacts): the sequence completes on the 1-minute bar (3, 2) -> order at its close (no wait for the 5-minute close)
+    b5, b1 = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(3, 2): [L]})
+    r5 = run(["ZC-D"], b1, ov=dict(TC1, tcU300=True))
+    ok5, det5 = orc1(r5, b1, b5, ["ZC-D"])
+    ck("W5 1分→5分 (5分を含むので接触は確定 5分足): 揃った 1分足 (00:17、5分足 3 の 3 本目) の確定で発注 → 00:18 の始値で約定 (5分足の確定 00:20 を待たない)",
+       len(r5.mkts()) == 1 and r5.mkts()[0][1] == 17 and r5.trades()[0][3] == 18 and ok5, f"{r5.mkts()} {det5}")
+    # W6 5-minute contacts: a TC inside the contact 5-minute bar (before its close) and on its last 1-minute bar is not used
+    b5, b1 = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(2, 1): [L], (2, 4): [L]})
+    r6 = run(["ZC-D"], b1, ov=TC5)
+    ck("W6 5分の接触: 接触した 5分足の中 (00:11) と最後の 1分足 (00:14、接触の判定と同じ足) の TC は使わない (待機はその 5分足の確定で始まる)",
+       not r6.mkts() and r6.u(1).nWait == 1 and orc1(r6, b1, b5, ["ZC-D"])[0], f"{r6.hist[10:16]}")
+    # W7 AND with a 5-minute timing: TC on (3, 1) + TE on the 5-minute bar 4 -> order at the close of the 5-minute bar 4 (1-minute bar (4, 4))
+    b5, b1 = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(3, 1): [L]}, sig5={4: [("TE", L)]})
+    r7 = run(["ZC-D"], b1, tims=("TC", "TE"), tim="AND", ov=TC5)
+    ok7, det7 = orc1(r7, b1, b5, ["ZC-D"], tims=("TC", "TE"), tim="AND")
+    ck("W7 AND (TC + TE): TC は 1分足 00:16 で成立済み、TE は 5分足 4 の確定 (00:25) で成立 → 揃った 00:25 のチャート足で発注・00:25 の始値で約定。成立時刻 = 遅い方 00:25",
+       len(r7.mkts()) == 1 and r7.mkts()[0][1] == 24 and r7.trades()[0][3] == 25 and r7.u(1).rSg == tm(25) and ok7, f"{r7.mkts()} {r7.u(1).rSg} {det7}")
+    # W8 no double order: TC on two consecutive 1-minute bars -> one order (the wait ends at the first)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L], (2, 3): [L], (3, 0): [L]})
+    r8 = run(["ZC-D"], b1, ov=TC1)
+    ck("W8 同じ待機から重複発注しない: 接触後の 1分足 3 本に TC → 発注 1 回 (最初の足)。成立後の合図は新しい待機が無いので使われない",
+       len(r8.mkts()) == 1 and r8.u(1).nOrd == 1 and r8.u(1).nSat == 1 and orc1(r8, b1, b5, ["ZC-D"])[0], f"{r8.mkts()}")
+    # W9 the warm-up counts 5-minute bars on a 1-minute chart
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    r9a = run(["ZC-D"], b1, ov=dict(TC1, zcWarm=3))
+    r9b = run(["ZC-D"], b1, ov=dict(TC1, zcWarm=2))
+    ck("W9 助走本数は 5分足で数える: 1分足 12 本目の成立時点で処理済みの 5分足は 2 本 → 助走 3 なら見送り「発注開始前・助走」、助走 2 なら発注 (1分足 12 本ではない)",
+       not r9a.mkts() and r9a.u(1).nSk[4] == 1 and len(r9b.mkts()) == 1, f"{r9a.counts()} {r9b.counts()}")
+    # W10 LONG and SHORT satisfied on the same 1-minute bar -> both skipped
+    both = zr.merge(zr.zc(2, 1, 4300.0), zr.zc(1, 1, 4320.0))
+    rowsb = [(4310, 4311, 4309, 4310)] * 6
+    b5, b1 = m1_rows_bars(rowsb, both, m1rows={(2, 1): (4310, 4318.5, 4301.5, 4310)}, tc1={(2, 3): [L, S]})
+    r10 = run(["ZC-D", "ZC-4H"], b1, ov=TC1)
+    ck("W10 LONG と SHORT が同じ 1分足で成立 → 両方見送り (「両方向同時」)",
+       r10.u(1).nSk[2] == 1 and r10.u(-1).nSk[2] == 1 and not r10.mkts() and orc1(r10, b1, b5, ["ZC-D", "ZC-4H"])[0], f"{r10.counts()}")
+    # W11 a data anomaly stops the order also on a 1-minute bar (the state is decided on the 5-minute bars)
+    zdF = zr.zd(2, 4300.0)
+    b5, b1 = m1_rows_bars(rows, zdF, m1rows={(2, 1): TOUCH1}, tc1={(4, 1): [L]}, feeds={3: {"zdT3": 0.0}})
+    r11 = run(["ZD-D"], b1, ov=TC1)
+    b5, b1b = m1_rows_bars(rows, zdF, m1rows={(2, 1): TOUCH1}, tc1={(3, 3): [L]}, feeds={3: {"zdT3": 0.0}})
+    r11b = run(["ZD-D"], b1b, ov=TC1)
+    ck("W11 データ異常 (状態は 5分足の確定で判定): 待機中に ZD-D が外部 OFF (状態 8) の 5分足 3 が確定した後の 1分足 (00:21) の TC → 発注しない "
+       "(見送り「データ異常」、待機終了)。5分足 3 の確定前 (00:18) の TC は、その時点で確定している 5分足 2 までの状態 (正常) で発注",
+       not r11.mkts() and r11.u(1).nSk[6] == 1 and r11.u(1).nWait == 1 and orc1(r11, b1, b5, ["ZD-D"])[0] and len(r11b.mkts()) == 1
+       and orc1(r11b, b1b, b5, ["ZD-D"])[0], f"{r11.counts()} {r11b.counts()}")
+    # W13 5-minute contacts: a wait that ends on a 1-minute bar (TC) inside the 5-minute bar 4 still counts as "waiting at the start of that
+    #     5-minute bar" for the contact found at its close (ZCTS-1b: no new wait from that bar)
+    rows13 = [UP, TOUCH, (4308, 4313, 4307.5, 4312), (4312, 4313, 4301.8, 4306), UP, UP]
+    b5, b1 = m1_rows_bars(rows13, zr.zc(2, 1, 4300.0), tc1={(4, 0): [L]})
+    r13 = run(["ZC-D"], b1, ov=dict(TC5, ztN=12))
+    ck("W13 5分の接触 × ZCTS-1b: 5分足 4 の最初の 1分足の TC で待機が成立・終了 → 同じ 5分足 4 の確定で見つかった接触 (離脱後の武装に到達) は「待機中の接触」"
+       "(その 5分足の開始時点で待機中だったため。新しい待機は始めない)",
+       len(r13.mkts()) == 1 and r13.u(1).nWait == 1 and r13.u(1).nCt == 2 and r13.u(1).nSk[0] == 1 and orc1(r13, b1, b5, ["ZC-D"])[0], f"{r13.counts()}")
+    # W14 a TC on an invalid 1-minute bar (high < max(open, close)) -> skipped as 不正足 (the wait ends)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (3, 1): (4308, 4307, 4306, 4308)}, tc1={(3, 1): [L]})
+    r14 = run(["ZC-D"], b1, ov=TC1)
+    ck("W14 不正な 1分足 (高値 < 始値・終値) で TC が揃った → 発注しない (見送り「不正足」、待機終了)",
+       not r14.mkts() and r14.u(1).nSk[5] == 1 and r14.u(1).nWait == 1 and orc1(r14, b1, b5, ["ZC-D"])[0], f"{r14.counts()}")
+    # W15 the deadline (fine, N = 6: contact in the 5-minute bar 2 -> the deadline is the close of the 5-minute bar 8 = 00:45): a mid-bar STB
+    #     completed by the 15-second bar closing exactly at 00:45 (tcPeekC on the last 1-minute bar) is valid; a start-of-bar signal with t = 00:45
+    #     (needs the open after the deadline; on the next 1-minute bar) and one 15 seconds later are not
+    res15 = {}
+    for nm, tc1, tce in (("期限ちょうどに確定した 15秒足の途中 STB", {}, (8, 4)), ("期限ちょうどの開始判定 (t = 00:45、次の 1分足で届く)", {(9, 0): [L]}, None),
+                         ("期限を 15秒過ぎた途中 STB (00:45:15、次の 1分足)", {(9, 0): [L]}, None)):
+        b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1=tc1)
+        if tce:
+            b1[tce[0] * 5 + tce[1]]["sig"].add(("TCE", L))
+        if nm.startswith("期限を 15秒"):
+            b1[45]["tcT"] = {L: tm(45) + 15_000}
+        rr = run(["ZC-D"], b1, ov=TC1)
+        res15[nm] = (len(rr.mkts()), rr.mkts()[0][1] if rr.mkts() else None, rr.u(1).rSg, orc1(rr, b1, b5, ["ZC-D"])[0])
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(5, 0): [L]})
+    b1[24]["sig"].add(("TCE", L))
+    b1[25]["tcT"] = {L: tm(25)}
+    r15d = run(["ZC-D"], b1, ov=TC1)
+    res15["期限でない 5分足の確定ちょうどの途中 STB (次の 1分足で受け付ける)"] = (len(r15d.mkts()), r15d.mkts()[0][1] if r15d.mkts() else None, r15d.u(1).rSg,
+                                                                 orc1(r15d, b1, b5, ["ZC-D"])[0])
+    ck("W15 期限ちょうど (接触 = 5分足 2 の中、期限 = 5分足 8 の確定 00:45): 00:45 に確定した 15秒足の途中 STB で揃った合図 (成立時刻 00:45 = 期限) は期限の 1分足 "
+       "(00:44、確定 00:45) で受け付けて発注 (次の 1分足へ送らない)。成立時刻 00:45 の開始判定 (始値が期限の後) と 00:45:15 の合図は期限切れの後 = 発注しない",
+       res15 == {"期限ちょうどに確定した 15秒足の途中 STB": (1, 44, tm(45), True), "期限ちょうどの開始判定 (t = 00:45、次の 1分足で届く)": (0, None, None, True),
+                 "期限を 15秒過ぎた途中 STB (00:45:15、次の 1分足)": (0, None, None, True),
+                 "期限でない 5分足の確定ちょうどの途中 STB (次の 1分足で受け付ける)": (1, 25, tm(25), True)}, str(res15))
+    # W16 切替時点 (default): the TC of the 1-minute bar P is decided at P's close (t = P's time_close, given by tcStepX on the chart bar P).
+    #     1分単独: contact 00:11, P = the 1-minute bar 00:12 closes 00:13 -> order 00:13 -> filled at 00:13 = the open of the bar N (the switch moment)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    b1[12]["tcT"] = {L: tm(13)}
+    r16 = run(["ZC-D"], b1, ov=TC1)
+    #     5分単独 (5-minute contacts): contact on the 5-minute bar 2; P = the 5-minute bar 3 closes 00:20 (its last 1-minute bar 00:19) -> order 00:20 ->
+    #     filled 00:20 = the open of the 5-minute bar 4 (= its first 1-minute bar)
+    b5b, b1b = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(3, 4): [L]})
+    b1b[19]["tcT"] = {L: tm(20)}
+    r16b = run(["ZC-D"], b1b, ov=TC5)
+    #     1分→5分: 1-minute P 00:16 (t 00:17) then the 5-minute P bar 3 (t 00:20) -> complete at 00:20 on the chart bar 00:19
+    b5c, b1c = m1_rows_bars(rows4, zr.zc(2, 1, 4300.0), tc1={(3, 4): [L]})
+    b1c[19]["tcT"] = {L: tm(20)}
+    r16c = run(["ZC-D"], b1c, ov=dict(TC1, tcU300=True))
+    ck("W16 切替時点 (既定): 1分単独 = 1分足 00:12 の確定 (00:13) で成立 → その確定で発注 → 00:13 の始値 (切替の瞬間) で約定。5分単独 = 5分足 3 の確定 (00:20、最後の 1分足 00:19) "
+       "で発注 → 00:20 の始値 = 5分足 4 の始値で約定。1分→5分 = 揃った 00:20 で発注 → 00:20 に約定",
+       r16.mkts()[0][1] == 12 and r16.trades()[0][3] == 13 and r16.u(1).rSg == tm(13) and r16.u(1).rFl == tm(13) and orc1(r16, b1, b5, ["ZC-D"])[0]
+       and r16b.mkts()[0][1] == 19 and r16b.trades()[0][3] == 20 and r16b.u(1).rSg == tm(20) and r16b.u(1).rFl == tm(20) == b5b[4]["t"]
+       and r16c.trades()[0][3] == 20, f"{r16.mkts()} {r16.trades()} {r16b.mkts()} {r16b.trades()} {r16c.trades()}")
+    # W12 the zone values / registration times / 5-minute numbers on a 1-minute chart == on the 5-minute chart (new source, random path)
+    bars5 = add_anom(add_sig(zs.zcs_bars(4, 700), 4), 4)
+    z5 = Runner(["ZC-D", "ZD-1H", "ZF-FVG-4H", "ZB-5m", "ZE-D"], "OR", ("TE",), "OR", {}, src=src)
+    z5.run(bars5)
+    b1 = to_1m([dict(b) for b in bars5])
+    z1 = Runner(["ZC-D", "ZD-1H", "ZF-FVG-4H", "ZB-5m", "ZE-D"], "OR", ("TE",), "OR", {}, src=src)
+    z1.run(b1)
+    zh1 = [z1.zone_hist[i] for i in z1.d5_idx]
+    reg = lambda rr: sorted((z.id, z.gid, z.aBar, z.aTime) for ix in rr["zsIx"] for z in ix.z)      # noqa: E731
+    ck("W12 実行足を 1分にしても Zone は同じ: 5分足ごとの有効 Zone (ID・根拠・向き・帯・iFVG)・登録した 5分足の番号と時刻・ZB の帯・データ異常の状態が 5分チャートと一致",
+       zh1 == z5.zone_hist and reg(z1) == reg(z5) and len(z5.zone_hist) == 700 and sum(len(h) for h in z5.zone_hist) > 1000
+       and list(z1["zcMaOk"]) == list(z5["zcMaOk"]) and list(z1["lbZdStat"]) == list(z5["lbZdStat"]) and z1.chk_bad == 0, f"{len(zh1)}")
+    return res
+
+
+_OLD = {}
+
+
+def OLD_SRC(rev=NEW_BASE):
+    if rev not in _OLD:
+        try:
+            _OLD[rev] = subprocess.run(["git", "show", f"{rev}:ZoneConfluenceTimingStrategyXAU.pine"], cwd=ROOT, capture_output=True, text=True,
+                                       check=True).stdout
+        except Exception:        # noqa: BLE001
+            _OLD[rev] = None
+    return _OLD[rev]
+
+
+def add_tc1(b1, seed, p=0.03):
+    rnd = random.Random(seed * 17 + 9)
+    for b in b1:
+        b["sig"] = {("TC", d) for d in (1, -1) if rnd.random() < p}
+    return b1
+
+
+Z3_SETUPS = [(["ZC-D", "ZC-W"], "OR", ("TC",), "OR", TC1), (["ZB-5m", "ZC-4H"], "AND", ("TC",), "OR", dict(TC1, tcU15=True)),
+             (["ZC-1H", "ZD-4H", "ZF-FVG-1H"], "OR", ("TC",), "OR", TC5), (["ZC-D", "ZE-4H"], "OR", ("TC", "TE"), "OR", TC1),
+             (["ZB-1m", "ZC-4H"], "OR", ("TC", "TA"), "AND", TC15), (["ZC-1H", "ZC-4H", "ZB-5m"], "AND", ("TC",), "OR", dict(TC1, ztN=3, zcDepMin=10))]
+
+
+def zcts3_random(seeds):
+    """random 1-minute charts (5-minute paths split along the broker path, random TC per 1-minute bar) vs the oracle"""
+    tot = dict(trades=0, fine_wait=0, m5_wait=0, ord=0, exp=0, fine_ord=0)
+    for seed in seeds:
+        bars5 = add_anom(add_sig(zs.zcs_bars(seed, 600), seed), seed)
+        for si, (zones, comb, tims, tim, ov) in enumerate(Z3_SETUPS):
+            b5 = [dict(b) for b in bars5]
+            b1 = add_tc1(to_1m(b5), seed * 10 + si)
+            r = Runner(zones, comb, tims, tim, ov).run(b1)
+            orc = oracle(b1, prm_of(r), zs.zcr_snaps(b5, r.need, prm_of(r)), zones, comb, tims, tim)
+            ok, det = compare(r, orc)
+            cn = r.counts()
+            fine = r["ztFine"]
+            tot["trades"] += len(r.trades())
+            tot["ord"] += sum(c["ord"] for c in cn.values())
+            tot["exp"] += sum(c["exp"] for c in cn.values())
+            tot["fine_wait" if fine else "m5_wait"] += sum(c["wait"] for c in cn.values())
+            tot["fine_ord"] += sum(c["ord"] for c in cn.values()) if fine else 0
+            check(f"W-C 乱数 1分チャート seed {seed}-{si} ({zones} {comb} / {tims} {tim} / {'細かい接触' if fine else '5分の接触'}) == オラクル (毎 1分足の状態・取引・件数)",
+                  ok and len(r.hist) == len(b1), f"{cn} {det}")
+    check("W-C 乱数 1分チャートの合計で、細かい接触の待機・発注、5分の接触の待機、期限切れ、約定が起きている",
+          tot["fine_wait"] >= 30 and tot["m5_wait"] >= 20 and tot["fine_ord"] >= 5 and tot["exp"] >= 10 and tot["trades"] >= 10, str(tot))
+
+
+def zcts3_same_as_old():
+    """ZCTS-3 vs the version before (dd5aaa1, 5-minute chart only)"""
+    old = OLD_SRC()
+    if old is None:
+        check("W-K 旧版 (dd5aaa1) を読めない", False)
+        return
+    bad5, bad1, n5, n1, ntr5, ntr1, nz = [], [], 0, 0, 0, 0, 0
+    for seed in (1, 2, 3, 4, 5, 6):
+        for j in (0, 1, 2, 3):
+            bars = add_newza(add_anom(add_sig(zs.zcs_bars(seed, 1200), seed), seed))
+            zones, comb, tims, tim, ov = random_setup(seed, j)
+            rn = Runner(zones, comb, tims, tim, ov).run(bars)
+            ro = Runner(zones, comb, tims, tim, ov, src=old).run(bars)
+            n5 += 1
+            ntr5 += len(rn.trades())
+            if not (rn.hist == ro.hist and rn.trades() == ro.trades() and rn.counts() == ro.counts() and rn.zone_hist == ro.zone_hist):
+                bad5.append((seed, j))
+            # the same setup without TC on a 1-minute chart (path-consistent split) == the old version on the 5-minute chart
+            tims1 = tuple(x for x in tims if x != "TC") or ("TE",)
+            b5 = [dict(b) for b in bars]
+            for b in b5:
+                b["sig"] = {x for x in (b.get("sig") or ()) if x[0] != "TC"}
+            ro1 = Runner(zones, comb, tims1, tim, ov, src=old).run(b5)
+            b1 = to_1m([dict(b) for b in b5])
+            rn1 = Runner(zones, comb, tims1, tim, ov).run(b1)
+            n1 += 1
+            ntr1 += len(ro1.trades())
+            nz += sum(len(h) for h in ro1.zone_hist)
+            if not (m1_trades(rn1) == ro1.trades() and rn1.counts() == ro1.counts() and [rn1.hist[i] for i in rn1.d5_idx] == ro1.hist
+                    and [rn1.zone_hist[i] for i in rn1.d5_idx] == ro1.zone_hist and len(rn1.d5_idx) == len(b5)):
+                bad1.append((seed, j))
+    check("W-K 5分チャートの結果は旧版 (dd5aaa1) と一致 (TC を含む乱数 6 系列 × 4 設定: 毎足の武装・接触・待機・成立済み、取引、件数、有効 Zone)",
+          not bad5 and n5 == 24 and ntr5 > 10, f"{bad5} trades={ntr5}")
+    check("W-K TC を選ばない設定 (TA / TE / TD) は 1分チャートでも旧版 (5分チャート) と一致: 約定 (5分足・価格)・決済 (価格・5分足)・件数・5分足ごとの状態と有効 Zone "
+          "(1分足は 5分足の値動きを broker の経路どおりに分けたもの。次の 5分の最初の 1分足の始値 = 5分足の始値)",
+          not bad1 and n1 == 24 and ntr1 > 10 and nz > 1000, f"{bad1} trades={ntr1}")
+
+
+def zcts3_causality():
+    bars5 = add_anom(add_sig(zs.zcs_bars(7, 500), 7), 7)
+    b1 = add_tc1(to_1m([dict(b) for b in bars5]), 7)
+    full = Runner(["ZC-D", "ZC-W", "ZB-5m"], "OR", ("TC",), "OR", TC1).run(b1)
+    half = Runner(["ZC-D", "ZC-W", "ZB-5m"], "OR", ("TC",), "OR", TC1).run(b1[:1200])
+    cut = lambda tt: [t[:4] + (t[4:] if t[5] is not None and t[5] < 1199 else ()) for t in tt if t[3] < 1199]      # noqa: E731
+    check("W-K 1分チャートの因果性: 前半だけの実行 == 全体実行の前半 (毎 1分足の状態・約定・前半の決済)。約定は発注した 1分足の次の (有効な) 1分足の始値だけ",
+          full.hist[:1200] == half.hist and cut(full.trades()) == cut(half.trades()) and len(half.trades()) > 0
+          and all(next_open(b1, t["obar"]) == (t["bar"], t["px"]) for t in full.broker.trades_all()), f"{len(half.trades())}")
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# ZCTS-3: the library's TC per chart bar (LabTimingXAU.pine tcStepC, translated) vs tcStep (5-minute bars) and the standalone models
+LIBF = os.path.join(ROOT, "LabTimingXAU.pine")
+S15 = 15_000
+
+
+def lib_env():
+    s = read(LIBF)
+    a = s.index("// TC サッツバンド転換: 状態・設定・入力")
+    b = s.index("// TD ストキャスMTF (Lab LAB-19 の写し")
+    txt = s[a:b].replace("export type", "type").replace("\nexport ", "\n")
+    env = ap.make_env(ap.Broker(), [])
+    env.update(array__new=lambda n=0, v=None: [v] * n, array__copy=lambda a_: list(a_), array__includes=lambda arr, v: v in arr,
+               array__insert=lambda arr, i, v: arr.insert(i, v))
+    exec(compile(ap.Translator().translate(ap.logical_lines(txt)), "<LabTimingXAU TC>", "exec"), env)
+    import copy as _cp
+    env["TcState"].copy = lambda self: _cp.copy(self)          # Pine's built-in UDT copy() (shallow)
+    return env
+
+
+def pack16(p):
+    p = tuple(p) + (None, 0, 0)[len(p) - 13:] if len(p) < 16 else tuple(p)
+    return [p[0], p[1] or 0, p[2] or 0, p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11], p[12], p[13], p[14] or 0, p[15] or 0]
+
+
+def tc_cfg(env, useA=None, useB=None, wait=5):
+    A, B = useA or (False,) * 4, useB or (False,) * 4
+    return env["TcCfg"].new(wait, useA is not None, *A, useB is not None, *B, True, True, True, True, False, [False] * 48)
+
+
+def ltf(env, packs, rows=None):
+    cols = list(zip(*[pack16(p) for p in packs])) if packs else [()] * 16
+    cols = [list(c) for c in cols]
+    if rows is None:
+        return env["TcLtf"].new(*cols, None, None, None, None)
+    return env["TcLtf"].new(*cols, [r["h"] for r in rows], [r["l"] for r in rows], [r["c"] for r in rows], [r["TC"] for r in rows])
+
+
+def run_lib(env, T, b15, tfs, cms, useA=None, useB=None, old=False, drop=None):
+    """tcStepC on chart bars of cms ms (or tcStep on 5-minute bars with old=True). drop = rank whose data is replaced by junk (unselected).
+    Returns {(chart bar start, p, d): latest time}"""
+    st = env["tcNew"]()
+    cfg = tc_cfg(env, useA, useB)
+    starts = sorted({t - t % cms for t in T})
+    rk = {r: dict(zip(tfs[r][0], tfs[r][1])) for r in range(4)}
+    if drop is not None:
+        rk[drop] = {k: (k, 2, 2, 1.0, 1, 1, 0.5, 0.5, None, None, None, None, k - 1, 0, 7, 7) for k in rk[drop]}
+    out = {}
+    for cs in starts:
+        ce = cs + cms
+        idx = [i for i, t in enumerate(T) if cs <= t < ce]
+        rows = [dict(h=b15[i]["h"], l=b15[i]["l"], c=b15[i]["c"], TC=T[i] + S15) for i in idx]
+        q15 = ltf(env, [rk[0][T[i]] for i in idx], rows)
+        qs = [ltf(env, [rk[r][k] for k in sorted(rk[r]) if cs <= k < ce]) for r in (1, 2, 3)]
+        env.update(time=cs, time_close=ce)
+        if old:
+            p5 = pack16(rk[3][cs])
+            sig = env["tcStep"](st, cfg, q15, qs[0], qs[1], env["TcCur"].new(*p5), None, None, None, None, None, None, None, None)
+        else:
+            sig = env["tcStepC"](st, cfg, q15, qs[0], qs[1], qs[2], cms, None, None, None, None, None, None, None, None)
+        for q, v in enumerate(sig):
+            if v is not None:
+                out[(cs, q // 2, q % 2)] = v
+    return out
+
+
+def model_sig(T, b15, tfs, cms, useA=None, useB=None):
+    """the standalone models (tests/sss_sim.py mid_model = 帯→フラット / model_b = フラット→帯): completion time = the latest event of the
+    completed sequence; reported on the chart bar containing it. Key (chart bar start, pattern, d 0 SELL / 1 BUY)."""
+    import sss_sim as ss
+    out = {}
+    for p, sig in ((0, ss.mid_model(T, b15, tfs, use=useA)[0] if useA else []), (1, ss.model_b(tfs, useB)[0] if useB else [])):
+        for (_x, dr, times) in sig:
+            t = max(times)
+            key = (t - t % cms, p, 0 if dr == "SELL" else 1)
+            out[key] = max(out.get(key, t), t)
+    last = max(t - t % cms for t in T)
+    return {k: v for k, v in out.items() if k[0] <= last}
+
+
+def lib_cases():
+    import sss_sim as ss
+    from datetime import datetime, timezone
+    env = lib_env()
+    T0_ = int(datetime(2026, 1, 5, 1, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    settings = [((False, False, True, False), None), ((False, False, False, True), None), ((True, False, True, False), None),
+                ((False, True, True, True), None), (None, (False, True, True, False)), ((True, True, True, False), (False, False, True, True)),
+                ((True, True, True, True), (True, True, True, True))]
+    same_old = n_old = agree = n_runs = nsig = 0
+    diffs = []
+    per_tf = {}
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        tfs = ss.series_tfs(T, b15)
+        for useA, useB in settings:
+            o5 = run_lib(env, T, b15, tfs, 300_000, useA, useB, old=True)
+            n5 = run_lib(env, T, b15, tfs, 300_000, useA, useB)
+            n_old += 1
+            same_old += o5 == n5
+            for cms in (15_000, 30_000, 60_000, 300_000):
+                got = run_lib(env, T, b15, tfs, cms, useA, useB)
+                exp = model_sig(T, b15, tfs, cms, useA, useB)
+                n_runs += 1
+                nsig += len(exp)
+                per_tf[cms] = per_tf.get(cms, 0) + len(exp)
+                agree += got == exp
+                if got != exp and len(diffs) < 3:
+                    diffs.append((seed, cms, useA, useB, sorted(set(got.items()) ^ set(exp.items()))[:3]))
+    check("L ライブラリ tcStepC (/3 で追加) を 5分足ごとに呼ぶと、既存の tcStep (/2) と毎足同じ合図 (3 系列 × 7 設定。両パターン・単独 / 複数の時間足)",
+          same_old == n_old == 21, f"{same_old}/{n_old}")
+    check("L tcStepC をチャート足 (15秒 / 30秒 / 1分 / 5分) ごとに呼んだ合図 (成立時刻・パターン・方向・報告するチャート足) == 単体インジの独立モデル "
+          "(tests/sss_sim.py の mid_model / model_b: 選んだ時間足を短い順に揃える・同時刻・待ち時間・成立記録の消去)",
+          agree == n_runs and nsig > 100 and all(v > 10 for v in per_tf.values()), f"{agree}/{n_runs} {per_tf} {diffs}")
+    # unselected timeframes do not change the result
+    same_u, n_u, chg = True, 0, 0
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        tfs = ss.series_tfs(T, b15)
+        a = run_lib(env, T, b15, tfs, 60_000, (False, False, True, False))
+        same_u &= a == run_lib(env, T, b15, tfs, 60_000, (False, False, True, False), drop=1) == run_lib(env, T, b15, tfs, 60_000, (False, False, True, False), drop=3)
+        n_u += len(a)
+        chg += run_lib(env, T, b15, tfs, 60_000, (False, True, True, False), drop=1) != run_lib(env, T, b15, tfs, 60_000, (False, True, True, False))
+    check("L 選んでいない時間足 (1分単独での 30秒・5分) のデータを変えても合図は同じ (3 系列)。選んだ 30秒のデータを変えると変わる",
+          same_u and n_u >= 3 and chg >= 1, f"{n_u} {chg}")
+    # hand-made sequences on a 1-minute chart (帯→フラット SELL starts; 15秒 / 30秒 / 1分 / 5分)
+    H = 3600_000
+
+    def hm(h_, mi, se=0):
+        return T0_ - T0_ % (24 * H) + h_ * H + mi * M1 + se * 1000
+
+    def seqcase(starts, use, n=80, cms=60_000):
+        T, b15, tfs = ss.hand_case(hm(1, 0), n, {}, {}, starts)
+        return run_lib(env, T, b15, tfs, cms, use)
+    one = seqcase({(2, hm(1, 3)): (2, 0)}, (False, False, True, False))
+    five = seqcase({(3, hm(1, 5)): (2, 0)}, (False, False, False, True))
+    order = seqcase({(2, hm(1, 3)): (2, 0), (3, hm(1, 5)): (2, 0)}, (False, False, True, True))
+    rev = seqcase({(3, hm(1, 5)): (2, 0), (2, hm(1, 7)): (2, 0)}, (False, False, True, True))
+    same = seqcase({(2, hm(1, 5)): (2, 0), (3, hm(1, 5)): (2, 0)}, (False, False, True, True))
+    edge = seqcase({(0, hm(1, 2, 0)): (2, 0), (2, hm(1, 7)): (2, 0)}, (True, False, True, False))
+    over = seqcase({(0, hm(1, 1, 45)): (2, 0), (2, hm(1, 7)): (2, 0)}, (True, False, True, False))
+    sec = seqcase({(0, hm(1, 2, 15)): (2, 0)}, (True, False, False, False), cms=15_000)
+    check("L 単独: 1分単独は 1分足の開始判定 01:03 がその 1分足 (01:03) で成立 (5分境界でない)。5分単独は 5分足の開始判定 01:05 が最初の 1分足 01:05 で成立 "
+          "(5分足の確定 01:10 を待たない)。15秒単独を 15秒チャートで → 01:02:15 の 15秒足で成立",
+          one == {(hm(1, 3), 0, 0): hm(1, 3)} and five == {(hm(1, 5), 0, 0): hm(1, 5)} and sec == {(hm(1, 2, 15), 0, 0): hm(1, 2, 15)}, f"{one} {five} {sec}")
+    check("L 複数足 (1分→5分): 正しい順 (1分 01:03 → 5分 01:05) は 01:05 で成立 / 逆順 (5分 01:05 → 1分 01:07) は成立しない / 同時刻 (01:05 の 1分と 5分) は短い足から "
+          "処理して成立 / 待ち時間ちょうど (15秒 01:02:00 → 1分 01:07:00 = 5 分) は成立、超過 (01:01:45 → 01:07:00) は成立しない",
+          order == {(hm(1, 5), 0, 0): hm(1, 5)} and rev == {} and same == {(hm(1, 5), 0, 0): hm(1, 5)} and edge == {(hm(1, 7), 0, 0): hm(1, 7)} and over == {},
+          f"{order} {rev} {same} {edge} {over}")
+    # a mid-bar STB flip whose 15-second close does not satisfy the flat band (the price went through and came back) -> no signal
+    SP = (0, 0, 0, 100.0, 1, 1, 90.0, 110.0, 120.0, 95.0, 118.0, 96.0)
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {(2, hm(1, 1)): SP}, {hm(1, 1, 15): (100.2, 94.0, 99.0)})
+    yes = run_lib(env, T, b15, tfs, 60_000, (False, False, True, False))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {(2, hm(1, 1)): SP}, {hm(1, 1, 15): (100.2, 88.0, 89.0)})
+    no = run_lib(env, T, b15, tfs, 60_000, (False, False, True, False))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 80, {(3, hm(1, 5)): SP}, {hm(1, 7, 15): (100.2, 94.0, 99.0)})
+    m1c = run_lib(env, T, b15, tfs, 60_000, (False, False, False, True))
+    m5c = run_lib(env, T, b15, tfs, 300_000, (False, False, False, True))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 80, {(3, hm(1, 5)): SP}, {hm(1, 10, 15): (100.2, 94.0, 99.0)})
+    m1n = run_lib(env, T, b15, tfs, 60_000, (False, False, False, True))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {(1, hm(1, 1, 30)): SP}, {hm(1, 1, 0): (100.2, 94.0, 99.0)})
+    w30 = run_lib(env, T, b15, tfs, 60_000, (False, True, False, False))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {(1, hm(1, 1, 30)): SP}, {hm(1, 1, 30): (100.2, 94.0, 99.0)})
+    w30b = run_lib(env, T, b15, tfs, 60_000, (False, True, False, False))
+    check("L 1分チャートの中の 30秒足: 30秒足 01:01:30 の途中 STB には、その足の中の 15秒足 (01:01:30 / 01:01:45) だけを使う (同じ 1分足の前の 30秒足の 15秒足 "
+          "01:01:00 の転換では成立しない。01:01:30 の 15秒足の転換なら 01:01:45 で成立)",
+          w30 == {} and w30b == {(hm(1, 1), 0, 0): hm(1, 1, 45)}, f"{w30} {w30b}")
+    check("L 5分足の途中 STB を 1分チャートで: 01:05 の 5分足の中の 15秒足 01:07:15 (確定 01:07:30) で転換 → 01:07 の 1分足で成立 (5分チャートでは 01:05 の 5分足で "
+          "同じ成立時刻)。次の 5分足 (01:10) の中の 15秒足は 01:05 の 5分足の途中 STB に使わない",
+          m1c == {(hm(1, 7), 0, 0): hm(1, 7, 30)} and m5c == {(hm(1, 5), 0, 0): hm(1, 7, 30)} and m1n == {}, f"{m1c} {m5c} {m1n}")
+    # tcPeekC: a mid STB on the 15-second bar closing at the chart bar's close (01:02:00) is seen on that chart bar (01:01) without changing the state;
+    # tcStepC reports it on the next chart bar as before. A start-of-bar signal at 01:02:00 is not seen by the peek.
+    def peek_run(T, b15, tfs, cms, useA):
+        env2 = env
+        st_ = env2["tcNew"]()
+        cfg = tc_cfg(env2, useA)
+        rk = {r: dict(zip(tfs[r][0], tfs[r][1])) for r in range(4)}
+        outS, outP = {}, {}
+        for cs in sorted({t - t % cms for t in T}):
+            ce = cs + cms
+            idx = [i for i, t in enumerate(T) if cs <= t < ce]
+            rows = [dict(h=b15[i]["h"], l=b15[i]["l"], c=b15[i]["c"], TC=T[i] + S15) for i in idx]
+            q15 = ltf(env2, [rk[0][T[i]] for i in idx], rows)
+            qs = [ltf(env2, [rk[r][k] for k in sorted(rk[r]) if cs <= k < ce]) for r in (1, 2, 3)]
+            env2.update(time=cs, time_close=ce)
+            sig = env2["tcStepC"](st_, cfg, q15, qs[0], qs[1], qs[2], cms, None, None, None, None, None, None, None, None)
+            pk = env2["tcPeekC"](st_, cfg)
+            for q, v in enumerate(sig):
+                if v is not None:
+                    outS[(cs, q // 2, q % 2)] = v
+            for q, v in enumerate(pk):
+                if v is not None:
+                    outP[(cs, q // 2, q % 2)] = v
+        return outS, outP
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {(2, hm(1, 1)): SP}, {hm(1, 1, 45): (100.2, 94.0, 99.0)})
+    pS, pP = peek_run(T, b15, tfs, 60_000, (False, False, True, False))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 40, {}, {}, {(2, hm(1, 2)): (2, 0)})
+    sS, sP = peek_run(T, b15, tfs, 60_000, (False, False, True, False))
+    hit = miss = same = 0
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        tfs = ss.series_tfs(T, b15)
+        for useA in ((True, False, True, False), (True, True, True, True), (False, True, True, False)):
+            oS, oP = peek_run(T, b15, tfs, 60_000, useA)
+            same += oS == run_lib(env, T, b15, tfs, 60_000, useA)
+            for (cs, p, d), v in oP.items():
+                if oS.get((cs + 60_000, p, d)) == v:
+                    hit += 1
+                else:
+                    miss += 1
+    check("L tcPeekC (/3): 1分足 01:01 の確定時刻 01:02:00 ちょうどに確定した 15秒足の途中 STB で揃う合図を 01:01 の足で返す (tcStepC は従来どおり 01:02 の足で報告)。"
+          "成立時刻 01:02:00 の開始判定は返さない (始値が後)。状態を変えない (呼んでも tcStepC の結果は同じ)、返した合図は次のチャート足の tcStepC の結果と一致 (乱数)",
+          pP == {(hm(1, 1), 0, 0): hm(1, 2)} and pS == {(hm(1, 2), 0, 0): hm(1, 2)} and sP == {} and sS == {(hm(1, 2), 0, 0): hm(1, 2)}
+          and same == 9 and miss == 0, f"{pP} {pS} {sP} {sS} same={same} hit={hit} miss={miss}")
+    check("L 採用条件を満たさない転換: 1分足の途中で 15秒足の安値が直前20本の安値 (95) を割り STB が赤に変わっても、その 15秒足の確定時の終値 (89) が 3 本すべての下 "
+          "(赤帯 = フラットでない) なら成立しない。終値 99 (フラット) なら 15秒足の確定時刻 01:01:30 で成立 (途中の値・未確定の足は使わない)",
+          yes == {(hm(1, 1), 0, 0): hm(1, 1, 30)} and no == {}, f"{yes} {no}")
+
+
+
+# ---- ZCTS-3 切替時点 (tcEvtX / tcStepX) ----------------------------------------------------------------------------------------
+def xpacks(T, b15):
+    """per rank: {P close time: the tcEvtX pack of bar P} (the next bar's start check with P's close in place of the next open), from the
+    standalone mirror (tests/sss_sim.py sat_series / f_evt / edge_mask)"""
+    import sss_sim as ss
+    out = {}
+    for rank, step in ((0, S15), (1, 30_000), (2, M1), (3, 5 * M1)):
+        g = {}
+        for t, b in zip(T, b15):
+            k = t - t % step
+            if k not in g:
+                g[k] = dict(o=b["o"], h=b["h"], l=b["l"], c=b["c"], v=b["v"])
+            else:
+                x = g[k]
+                x["h"], x["l"], x["c"], x["v"] = max(x["h"], b["h"]), min(x["l"], b["l"]), b["c"], x["v"] + b["v"]
+        ks = sorted(g)
+        bars = [g[k] for k in ks]
+        ser = ss.sat_series(bars)
+        d = {}
+        for j, k in enumerate(ks):
+            pr, P = ser[j]["prep"], ser[j]
+            o = bars[j]["c"]
+            ms, mb, stS, sdS, _ = ss.f_evt(o, pr)
+            ma, mz = ss.edge_mask(P["l1"] if pr["okP"] else None, P["l2"], P["stb"], P["d1"], P["d2"], P["sd"], pr["d1s"], pr["d2s"], sdS)
+            t = k + step
+            d[t] = (t, ms, mb, o, pr["st"] if pr["okP"] else None, pr["sd"], pr["l1s"], pr["l2s"], pr["hh20"], pr["ll20"], pr["hh9"], pr["ll9"], t, stS, ma, mz)
+        out[rank] = d
+    return out
+
+
+def run_libX(env, T, b15, tfs, xp, cms, useA=None, useB=None, cut=None):
+    """tcStepX on chart bars of cms ms. xp = xpacks (or hand-made {rank: {P close: pack}}). cut: stop after this chart bar start"""
+    st = env["tcNew"]()
+    xs = env["tcXNew"]()
+    cfg = tc_cfg(env, useA, useB)
+    rk = {r: dict(zip(tfs[r][0], tfs[r][1])) for r in range(4)}
+    out = {}
+    for cs in sorted({t - t % cms for t in T}):
+        if cut is not None and cs > cut:
+            break
+        ce = cs + cms
+        idx = [i for i, t in enumerate(T) if cs <= t < ce]
+        rows = [dict(h=b15[i]["h"], l=b15[i]["l"], c=b15[i]["c"], TC=T[i] + S15) for i in idx]
+        q15 = ltf(env, [rk[0][T[i]] for i in idx], rows)
+        qs = [ltf(env, [rk[r][k] for k in sorted(rk[r]) if cs <= k < ce]) for r in (1, 2, 3)]
+        ws = [ltf(env, [xp[r][k] for k in sorted(xp.get(r, {})) if cs < k <= ce]) for r in range(4)]
+        env.update(time=cs, time_close=ce)
+        sig = env["tcStepX"](st, xs, cfg, q15, qs[0], qs[1], qs[2], ws[0], ws[1], ws[2], ws[3], cms, None, None, None, None, None, None, None, None)
+        for q, v in enumerate(sig):
+            if v is not None:
+                out[(cs, q // 2, q % 2)] = v
+    return out
+
+
+def model_sigX(T, b15, tfs, xp, useA):
+    """pattern 帯→フラット in 切替時点: the standalone model mid_model fed with start packs whose masks = the 切替時点 masks (lines, judged with
+    P's close) + the start-of-bar STB bit (mask 4, judged with N's open as before); the mid-bar STB keeps N's open. Returns {(p, d, t)}"""
+    import sss_sim as ss
+    tf2 = {}
+    for r in range(4):
+        ks, packs = tfs[r]
+        np_ = []
+        for k, pk in zip(ks, packs):
+            x = xp[r].get(k)
+            xm, xb = (x[1] or 0, x[2] or 0) if x else (0, 0)
+            ms = xm + (4 if (pk[1] or 0) % 8 >= 4 else 0)
+            mb = xb + (4 if (pk[2] or 0) % 8 >= 4 else 0)
+            np_.append((pk[0], ms, mb) + tuple(pk[3:]))
+        tf2[r] = (ks, np_)
+    out = set()
+    for (_x, dr, times) in ss.mid_model(T, b15, tf2, use=useA)[0]:
+        out.add((0, 0 if dr == "SELL" else 1, max(times)))
+    return out
+
+
+def libx_cases():
+    import sss_sim as ss
+    from datetime import datetime, timezone
+    env = lib_env()
+    T0_ = int(datetime(2026, 1, 5, 1, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    H = 3600_000
+
+    def hm(h_, mi, se=0):
+        return T0_ - T0_ % (24 * H) + h_ * H + mi * M1 + se * 1000
+    agree = n = nsig = 0
+    diffs = []
+    perturb_ok = 0
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        tfs = ss.series_tfs(T, b15)
+        xp = xpacks(T, b15)
+        for useA in ((False, False, True, False), (False, False, False, True), (True, False, True, False), (True, True, True, True)):
+            exp = model_sigX(T, b15, tfs, xp, useA)
+            for cms in (15_000, 60_000, 300_000):
+                got = {(p, d, v) for (cs, p, d), v in run_libX(env, T, b15, tfs, xp, cms, useA).items()}
+                last = max(T) + S15
+                exp_c = {x for x in exp if x[2] < last - cms}
+                got_c = {x for x in got if x[2] < last - cms}
+                n += 1
+                nsig += len(exp_c)
+                agree += got_c == exp_c
+                if got_c != exp_c and len(diffs) < 3:
+                    diffs.append((seed, useA, cms, sorted(got_c ^ exp_c)[:3]))
+    check("L 切替時点 (tcStepX): 揃った合図の成立時刻・パターン・方向 == 独立モデル (mid_model に「線の転換は前の足の終値で判定・STB の始値ギャップは始値で判定」"
+          "の開始 mask を与えたもの。3 系列 × 4 設定 × 15秒 / 1分 / 5分チャート)",
+          agree == n and nsig > 30, f"{agree}/{n} sig={nsig} {diffs}")
+    # no use of bar N: changing everything from a time X on does not change any signal reported on chart bars that close at or before X
+    n_base = n_chk = 0
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        for useA, useB in (((False, False, True, False), None), ((True, True, True, True), None), (None, (False, True, True, False))):
+            base = run_libX(env, T, b15, ss.series_tfs(T, b15), xpacks(T, b15), 60_000, useA, useB)
+            n_base += len(base)
+            for cut_i in (400, 520, 700, 880):
+                b2 = [dict(b) for b in b15]
+                for b in b2[cut_i:]:
+                    b.update(o=b["o"] + 7.3, h=b["h"] + 9.1, l=b["l"] - 4.2, c=b["c"] - 3.3)
+                alt = run_libX(env, T, b2, ss.series_tfs(T, b2), xpacks(T, b2), 60_000, useA, useB)
+                X = T[cut_i]
+                n_chk += 1
+                perturb_ok += {k: v for k, v in base.items() if k[0] + 60_000 <= X} == {k: v for k, v in alt.items() if k[0] + 60_000 <= X}
+    check("L 切替時点は足 N の値を使わない: ある時刻 X 以後の 15秒足 (足 N 以後の始値・高安・終値) を全部変えても、X までに確定したチャート足の合図は同じ "
+          "(3 系列 × 3 設定 (帯→フラット 1分単独 / 全時間足、フラット→帯 30秒→1分) × 4 か所)", perturb_ok == n_chk == 36 and n_base >= 5, f"{perturb_ok}/{n_chk} {n_base}")
+    # hand cases: a LINE flip judged at P's close (1-minute bar 01:02 closes 01:03:00)
+    def XP(t, ms=0, mb=0, stS=0, ma=0, mz=0, stP=1):
+        return (t, ms, mb, 100.0, stP, 1, 90.0, 110.0, None, None, None, None, t, stS, ma, mz)
+    T, b15, tfs = ss.hand_case(hm(1, 0), 80, {}, {})
+    one = run_libX(env, T, b15, tfs, {0: {}, 1: {}, 2: {hm(1, 3): XP(hm(1, 3), ms=2)}, 3: {}}, 60_000, (False, False, True, False))
+    old_one = run_lib(env, *ss.hand_case(hm(1, 0), 80, {}, {}, {(2, hm(1, 3)): (2, 0)}), 60_000, (False, False, True, False))
+    five = run_libX(env, T, b15, tfs, {0: {}, 1: {}, 2: {}, 3: {hm(1, 5): XP(hm(1, 5), ms=1)}}, 60_000, (False, False, False, True))
+    seq = run_libX(env, T, b15, tfs, {0: {}, 1: {}, 2: {hm(1, 3): XP(hm(1, 3), ms=2)}, 3: {hm(1, 5): XP(hm(1, 5), ms=1)}}, 60_000, (False, False, True, True))
+    rev = run_libX(env, T, b15, tfs, {0: {}, 1: {}, 2: {hm(1, 7): XP(hm(1, 7), ms=2)}, 3: {hm(1, 5): XP(hm(1, 5), ms=1)}}, 60_000, (False, False, True, True))
+    gap = run_libX(env, *ss.hand_case(hm(1, 0), 80, {}, {}, {(2, hm(1, 3)): (4, 0)}), {0: {}, 1: {}, 2: {}, 3: {}}, 60_000, (False, False, True, False))
+    check("L 切替時点の固定ケース (1分チャート): 1分単独 = 1分足 01:02 の確定 (01:03:00) で LINE2 の転換 → 01:02 のチャート足で成立 01:03:00 (既存の始値判定は 01:03 の足)。"
+          "5分単独 = 5分足 01:00 の確定 (01:05:00) → 01:04 の 1分足で成立。1分→5分 = 01:03 → 01:05 で 01:04 の足で成立 / 逆順 (5分 01:05 → 1分 01:07) は不成立。"
+          "STB の始値ギャップ (mask 4) は始値で判定するので 01:03 の足で成立 (遅れる)",
+          one == {(hm(1, 2), 0, 0): hm(1, 3)} and old_one == {(hm(1, 3), 0, 0): hm(1, 3)} and five == {(hm(1, 4), 0, 0): hm(1, 5)}
+          and seq == {(hm(1, 4), 0, 0): hm(1, 5)} and rev == {} and gap == {(hm(1, 3), 0, 0): hm(1, 3)}, f"{one} {old_one} {five} {seq} {rev} {gap}")
+
+# ----------------------------------------------------------------------------------------------------------------
+# ZCTS-3: frame for checking the circled image (the image is not here yet). Give 15-second bars (CSV: time ms UTC or ISO, open, high, low, close,
+# volume) around the marked time, the time (UTC) and the TC timeframe (15 / 30 / 60 / 300 s):
+#   PYTHONDONTWRITEBYTECODE=1 python3 tests/zcts_sim.py --image bars15.csv "2026-12-01 10:23" 60
+# It prints, for the target bars around the mark, f_satBand's LINE1 / LINE2 / STB (value / direction: +1 = Bull = green #068C8C, -1 = Bear = red)
+# and the band, which line changed direction at which bar (the bar giving the information vs the bar whose line is drawn changed), the TC start
+# masks of both patterns (帯→フラット: band P -> flat at the start + a line flip below / above the open; フラット→帯: the edge line flip) and the
+# mid-bar STB of 帯→フラット, and for a signal at t: the chart bar that processes it, the order time and the fill time on 15s / 1m / 5m charts.
+# IMAGE_CASES = [(csv path, "YYYY-mm-dd HH:MM[:SS]" UTC, timeframe seconds, expected side "BUY" / "SELL")] are checked when given.
+IMAGE_CASES = []
+
+
+def image_case(path, mark, tf_s, quiet=False):
+    import csv
+    import sss_sim as ss
+    from datetime import datetime, timezone
+
+    def ms(x):
+        x = x.strip()
+        if x.isdigit():
+            return int(x)
+        return int(datetime.fromisoformat(x.replace("Z", "")).replace(tzinfo=timezone.utc).timestamp() * 1000)
+    rows = [r for r in csv.reader(open(path, encoding="utf-8")) if r and not r[0].lower().startswith("time")]
+    T = [ms(r[0]) for r in rows]
+    b15 = [dict(o=float(r[1]), h=float(r[2]), l=float(r[3]), c=float(r[4]), v=float(r[5]) if len(r) > 5 else 1.0) for r in rows]
+    tfs = ss.series_tfs(T, b15)
+    rank = {15: 0, 30: 1, 60: 2, 300: 3}[int(tf_s)]
+    ks, packs = tfs[rank]
+    step = int(tf_s) * 1000
+    agg = {}
+    for t, b in zip(T, b15):
+        k = t - t % step
+        g = agg.setdefault(k, dict(o=b["o"], h=b["h"], l=b["l"], c=b["c"], v=0.0))
+        g["h"], g["l"], g["c"], g["v"] = max(g["h"], b["h"]), min(g["l"], b["l"]), b["c"], g["v"] + b["v"]
+    bars = [agg[k] for k in ks]
+    ser = ss.sat_series(bars)
+    tm = ms(mark)
+    j0 = max(1, min(range(len(ks)), key=lambda j: abs(ks[j] - tm)) - 3)
+    hms = lambda t: datetime.fromtimestamp(t / 1000, tz=timezone.utc).strftime("%m-%d %H:%M:%S")      # noqa: E731
+    out = []
+    for j in range(j0, min(len(ks), j0 + 7)):
+        P, N = ser[j - 1], ser[j]
+        pk = packs[j]
+        flips = [nm for nm, a, b in (("LINE1", P["d1"], N["d1"]), ("LINE2", P["d2"], N["d2"]), ("STB", P["sd"], N["sd"])) if a != b]
+        out.append(f"{hms(ks[j])} 足 o {bars[j]['o']:.2f} c {bars[j]['c']:.2f} | LINE1 {N['l1'] or 0:.2f} ({N['d1']:+d}) LINE2 {N['l2'] or 0:.2f} ({N['d2']:+d}) "
+                   f"STB {N['stb'] or 0:.2f} ({N['sd']:+d}) 帯 {N['st']:+d} | 方向が変わった線: {', '.join(flips) or 'なし'} "
+                   f"(LINE1 / LINE2 は 1 本前の足 {hms(ks[j - 1])} の確定値で決まり、この足から描かれる。STB はこの足の高値・安値) | "
+                   f"開始判定 SELL mask {pk[1]} BUY mask {pk[2]} (1 LINE1 / 2 LINE2 / 4 STB) フラット→帯 端の線 SELL {pk[14]} BUY {pk[15]}")
+    sigA = ss.mid_model(T, b15, tfs, use=tuple(i == rank for i in range(4)))[0]
+    sigB = ss.model_b(tfs, tuple(i == rank for i in range(4)))[0]
+    found = []
+    for p, sig in ((0, sigA), (1, sigB)):
+        for (_x, dr, times) in sig:
+            t = max(times)
+            if abs(t - tm) <= 3 * step:
+                found.append((p, dr, t))
+    for p, dr, t in sorted(found, key=lambda x: x[2]):
+        line = f"TC {('帯→フラット', 'フラット→帯＋端の線転換')[p]} {dr} 成立 {hms(t)}"
+        for cms in (15_000, 60_000, 300_000):
+            proc = t - t % cms + cms           # the chart bar containing t is processed at its close; the order fills at the next bar's open
+            line += f" | {cms // 1000}秒チャート: 処理・発注 {hms(proc)} → 約定 {hms(proc)} (次の足の始値)"
+        out.append(line)
+    if not quiet:
+        print("\n".join(out))
+    return found, out
+
 # ----------------------------------------------------------------------------------------------------------------
 MUTATIONS = [
     ("接触足の合図を使う (待機の開始を (2) の前にする代わりに、開始時に同じ足の合図を立てる)", "                    u.nWait += 1\n",
      "                    u.nWait += 1\n                    for t = 0 to 3\n                        if array.get(ztTs, t) and array.get(tmNow, t * 2 + (u.d == 1 ? 0 : 1))\n"
      "                            array.set(u.wf, t, true)\n"),
-    ("期限を N + 1 本目にする", "else if bar_index - u.wBar >= ztN", "else if bar_index - u.wBar > ztN"),
+    ("期限を N + 1 本目にする", "else if d5 and b5i - u.wBar >= ztN", "else if d5 and b5i - u.wBar > ztN"),
     ("期限切れで成立済みを消さない", "        array.set(u.wf, t, false)\n", "        array.set(u.wf, t, array.get(u.wf, t))\n"),
     ("待機中の接触で待機を作り直す (延長)", "                if u.w or array.get(w0, i)\n                    f_ztSkip(u, 0)\n", "                if false\n                    f_ztSkip(u, 0)\n"),
     ("タイミング AND を OR にする", "    ztAndT ? sel and all : any", "    any"),
@@ -1219,11 +2051,11 @@ MUTATIONS = [
     ("AND の共通帯を選択外の根拠で狭める代わりに、共通帯の上端を最初の根拠の上端にする", "int  qT = lv == 0 ? z.tt : math.min(array.get(iT, lv - 1), z.tt)",
      "int  qT = lv == 0 ? z.tt : array.get(iT, lv - 1)"),
     ("AND の共通区間の空チェックを外す", "bool ok = qL <= qT and f_zsOk(z, g, u.d) and f_zsFvgSide(z, g, u.d, c)", "bool ok = f_zsOk(z, g, u.d) and f_zsFvgSide(z, g, u.d, c)"),
-    ("接触中でも武装する", "if not bad and not u.on\n                if f_ztBest(u, cT)", "if not bad\n                if f_ztBest(u, cT)"),
+    ("接触中でも武装する", "if not cBad and not u.on\n                if f_ztBest(u, ztFine ? cC : cT)", "if not cBad\n                if f_ztBest(u, ztFine ? cC : cT)"),
     ("Zone の失効で待機を解除しない", "            if u.w and f_ztGone(u)", "            if false and f_ztGone(u)"),
     ("LONG で上端が最も低い候補を選ぶ", "r := ct > u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)", "r := ct < u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)"),
     ("FVG の接近条件 (終値が FVG の外) を外す", "    not array.get(ZS_FVG, g) or (d == 1 ? c > z.tt : c < z.tb)", "    true"),
-    ("離脱時間を外す", "if dist >= zcDepT or time_close - u.outT >= zcDepMs", "if dist >= zcDepT"),
+    ("離脱時間を外す", "if dist >= zcDepT or t1 - u.outT >= zcDepMs", "if dist >= zcDepT"),
     ("SL / TP の値幅を 2 倍にする", "profit = zsXT, loss = zsXT", "profit = zsXT * 2, loss = zsXT"),
     ("上位足フィルターを見ない", "not f_zsFbOk(u.d) ? 3 : -1", "false ? 3 : -1"),
     ("AND 探索の打ち切りを強くしすぎる (最良と同じ上端の枝も切る)", "(not fnd or qT >= u.cT)", "(not fnd or qT > u.cT)"),
@@ -1232,10 +2064,10 @@ MUTATIONS = [
     ("ZCTS-1b: 足の開始時点の待機を見ない (同じ足の待機終了の後に新しい待機を始める)", "                if u.w or array.get(w0, i)\n", "                if u.w\n"),
     ("ZCTS-1b: 武装でデータ異常の根拠を除かない", "            if no > 0 and not array.get(ztBadG, g)", "            if no > 0"),
     ("ZCTS-1b: AND の武装でデータ異常を見ない", "    else if k > 1 and not f_ztAnyBad(zsG)", "    else if k > 1"),
-    ("ZCTS-1b: 発注時のデータ異常を見ない", "bad ? 5 : f_ztAnyBad(u.wg) ? 6 :", "bad ? 5 :"),
+    ("ZCTS-1b: 発注時のデータ異常を見ない", "badO ? 5 : f_ztAnyBad(u.wg) ? 6 :", "badO ? 5 :"),
     ("ZCTS-1b: ZD の外部 OFF (状態 8) を異常にしない", "array.set(ztBadG, 9 + k, z1 == 8 or z1 == 9)", "array.set(ztBadG, 9 + k, z1 == 9)"),
-    ("ZCTS-1c C1: 異常な候補への到達でも接触中にする", "            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL) and not f_ztAnyBad(u.ag)",
-     "            else if u.arm and (u.d == 1 ? lT <= u.aT : hT >= u.aL)"),
+    ("ZCTS-1c C1: 異常な候補への到達でも接触中にする", "            else if u.arm and (u.d == 1 ? cL <= u.aT : cH >= u.aL) and not f_ztAnyBad(u.ag)",
+     "            else if u.arm and (u.d == 1 ? cL <= u.aT : cH >= u.aL)"),
     ("ZCTS-1c C2: OR の接触候補から異常な根拠を除かない", "            if m > 0 and not array.get(ztBadG, g)\n                int j = f_zsLower(ix, l - ix.maxW)",
      "            if m > 0\n                int j = f_zsLower(ix, l - ix.maxW)"),
     ("ZCTS-1c C3: 接触の帯の置き直しで異常な候補も使う", "    [cl, ct, bd ? 3 : ma ? 2 : ok and cl <= ct ? 1 : 0]", "    [cl, ct, ma ? 2 : ok and cl <= ct ? 1 : 0]"),
@@ -1244,6 +2076,26 @@ MUTATIONS = [
     ("ZCTS-2: 箱数を時間足で共有する (8H に 4H の箱数)", "k == 3 ? zaKeep4 : k == 4 ? zaKeep5 : zaKeep6", "k == 3 ? zaKeep4 : k == 4 ? zaKeep2 : zaKeep6"),
     ("ZCTS-2: 追加の時間足を登録しない", "        for k = 0 to 5\n            int   aid = array.get(fI, k)", "        for k = 0 to 2\n            int   aid = array.get(fI, k)"),
     ("ZCTS-2: 索引を範囲判定に戻す (g >= 22 → g - 7)", "    array.get(zsIx, array.get(ZS_IXG, g))", "    array.get(zsIx, g >= 22 ? g - 7 : g)"),
+    ("ZCTS-3: TC を 5分足の処理の足 (d5) でだけ受け付ける (5分足の確定まで待つ)", "bool hit = t == 1 ? not na(array.get(tcNow, sd)) or tcE : d5 and",
+     "bool hit = t == 1 ? d5 and not na(array.get(tcNow, sd)) or tcE : d5 and"),
+    ("ZCTS-3: 期限ちょうどに確定した途中 STB を受け付けない", "bool tcE = t == 1 and lastB and", "bool tcE = false and lastB and"),
+    ("ZCTS-3: 期限ちょうどの確認を期限でない足にも使う", "    bool lastB = d5 and b5i - u.wBar >= ztN\n", "    bool lastB = true\n"),
+    ("ZCTS-3: 細かい接触をしない (接触は 5分足の処理の足だけ)", "    bool cNow = ztFine or d5\n", "    bool cNow = d5\n"),
+    ("ZCTS-3: 待機の期限をチャート足の本数で数える", "                    u.wBar  := b5i\n", "                    u.wBar  := bar_index\n"),
+    ("ZCTS-3: 5分の接触で、今の 5分足の開始時点の待機 (u.w5) を見ない", "array.set(w0, i, ztFine ? u.w : u.w5)", "array.set(w0, i, u.w)"),
+    ("ZCTS-3: 不正なチャート足でも発注する", "    bool badO = badC or bad5\n", "    bool badO = bad5\n"),
+    ("ZCTS-3: 細かい接触でも武装を 5分足の終値で", "if f_ztBest(u, ztFine ? cC : cT)", "if f_ztBest(u, cT)"),
+    ("ZCTS-3: 期限切れを 5分足以外の足でも数える", "else if d5 and b5i - u.wBar >= ztN", "else if b5i - u.wBar >= ztN"),
+]
+LIB_MUTATIONS = [
+    ("ZCTS-3 ライブラリ: 切替時点でも確定時刻ちょうどのイベントを次のチャート足へ送る", "            f_tcSeqRun(s, c, p, d, true)\n", "            f_tcSeqRun(s, c, p, d, false)\n"),
+    ("ZCTS-3 ライブラリ: 切替時点で STB の始値ギャップ (mask 4) を捨てる", "                        f_tcEmit(tsx, tcg, 0, s0, 1, i, 1, f_tcBit4(ms), f_tcBit4(mb), s0)",
+     "                        f_tcEmit(tsx, tcg, 0, s0, 1, i, 1, 0, 0, s0)"),
+    ("ZCTS-3 ライブラリ: 前のチャート足で始まった対象足の続きを処理しない (1分チャートで 5分足の途中 STB を 2 本目以降の 1分足で失う)",
+     "            if span and n15 > 0 and not na(cur) and cur < time", "            if false and span and n15 > 0 and not na(cur) and cur < time"),
+    ("ZCTS-3 ライブラリ: このチャート足で始まった対象足に、その開始より前の 15秒足も使う", "\n                            if tr >= s0 and tr < e0 and", "\n                            if tr < e0 and"),
+    ("ZCTS-3 ライブラリ: 15秒足の行を対象足の終了以後まで使う", "                        if tr >= cur and tr < e1 and array.get(tsx.q15.TC, r) <= e1",
+     "                        if tr >= cur and array.get(tsx.q15.TC, r) <= e1 + 300000"),
 ]
 
 
@@ -1256,7 +2108,7 @@ def mutations():
         m = src.replace(a, b, 1)
         caught = []
         try:
-            fs = fixed_suite(m) + za2_cases(m)
+            fs = fixed_suite(m) + za2_cases(m) + zcts3_cases(m)
             if not all(x[1] for x in fs):
                 caught.append("F:" + next(x[0] for x in fs if not x[1])[:14])
         except Exception as ex:        # noqa: BLE001
@@ -1272,6 +2124,48 @@ def mutations():
                 except Exception as ex:        # noqa: BLE001
                     caught.append("C raised " + repr(ex)[:60])
                     break
+        if not caught:
+            for seed in (1, 2):
+                try:
+                    bars5 = add_anom(add_sig(zs.zcs_bars(seed, 400), seed), seed)
+                    for si, (zones, comb, tims, tim, ov) in enumerate(Z3_SETUPS):
+                        b5 = [dict(b) for b in bars5]
+                        b1 = add_tc1(to_1m(b5), seed * 10 + si)
+                        r = Runner(zones, comb, tims, tim, ov, src=m).run(b1)
+                        if not compare(r, oracle(b1, prm_of(r), zs.zcr_snaps(b5, r.need, prm_of(r)), zones, comb, tims, tim))[0]:
+                            caught.append(f"W-C seed {seed}-{si}")
+                            break
+                except Exception as ex:        # noqa: BLE001
+                    caught.append("W-C raised " + repr(ex)[:60])
+                if caught:
+                    break
+        check(f"X 変異「{name}」を検出", bool(caught), ", ".join(caught))
+
+
+def lib_mutations():
+    global LIBF
+    src = read(LIBF)
+    import tempfile
+    for name, a, b in LIB_MUTATIONS:
+        if src.count(a) < 1:
+            check(f"X 変異「{name}」: 対象の文字列がライブラリにある", False, a)
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=".pine", delete=False, encoding="utf-8") as f:
+            f.write(src.replace(a, b, 1))
+            tmp = f.name
+        keep = LIBF
+        LIBF = tmp
+        n0 = len(RESULTS)
+        try:
+            lib_cases()
+            libx_cases()
+            caught = [x[0][:20] for x in RESULTS[n0:] if not x[1]]
+        except Exception as ex:        # noqa: BLE001
+            caught = ["raised " + repr(ex)[:60]]
+        finally:
+            del RESULTS[n0:]
+            LIBF = keep
+            os.unlink(tmp)
         check(f"X 変異「{name}」を検出", bool(caught), ", ".join(caught))
 
 
@@ -1293,12 +2187,34 @@ def ltb(x):
     return re.sub(r"\blt\.", "ltb.", x)
 
 
+REN5 = [("bar_index", "b5i"), ("time_close", "b5tc"), ("time", "b5t"), ("open", "b5o"), ("high", "b5h"), ("low", "b5l"), ("close", "b5c")]
+
+
+def ren5(x):
+    """ZCTS-3: the 5-minute copies read the processed 5-minute bar: bar_index / time / time_close / open / high / low / close -> b5i / b5t / b5tc /
+    b5o / b5h / b5l / b5c (identifiers in code only; comments and strings unchanged)"""
+    out = []
+    for ln in x.split("\n"):
+        code = ap.strip_comment(ln)
+        if not code.strip():
+            out.append(ln)
+            continue
+        i = ln.index(code.rstrip()[-1], len(code.rstrip()) - 1) + 1 if code.strip() else 0
+        head, tail = ln[:len(code)], ln[len(code):]
+        parts = re.split(r'("[^"]*")', head)
+        for k in range(0, len(parts), 2):
+            for a_, b_ in REN5:
+                parts[k] = re.sub(r"(?<![\w.])" + a_ + r"(?![\w(])", b_, parts[k])
+        out.append("".join(parts) + tail)
+    return "\n".join(out)
+
+
 ZCS_COPIES = [
     ("import (ライブラリ・別名 ltb)", "import sekine3310/LabTimingXAU/2 as ltb", "import sekine3310/LabTimingXAU/2 as ltb"),
     ("入力 01 上位足フィルター", 'var string G_FB = "01 · 上位足サッツバンド フィルター"', "fbFlat = input.string("),
     ("入力 Zone (Z01〜Z02g-3)", "// ---- 入力: Zone (ZCR-9 と同じ入力名・初期値", "(本数は日足の bar_index)"),
     ("ZCS Select 区間 (zaUse1 = zsN00 ... 必要な種類・時間足)", "// ==== ZCS Select (begin)", "// ==== ZCS Select (end)"),
-    ("取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター・hlRun)", "// ---- 取得 (必要な種類・時間足だけ。", "bool hlRun = timeframe.isminutes"),
+    ("取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター)", "// ---- 取得 (必要な種類・時間足だけ。", 'bool fbFlatBoth = fbFlat == "両方向を許可"'),
     ("型 LbZone / LbAcc / ZsIdx", "// Zone 1 個。先頭 12 項目と inv / dead / zgUse / zgShow は Lab の LbZone と同じ並び・意味", "    int           maxW = 0     // 入れた帯の幅の最大"),
     ("ZC_GN / EPS / dsZone / ZC_M1", "array<string> ZC_GN = array.from(", "int    ZC_M1   = 60000"),
     ("Zone の状態配列 (zcMa〜zcMaUnk)", "var array<LbZone> zcMa       = array.new<LbZone>()", "var array<int>    zcMaUnk    = array.new_int(2, 0)"),
@@ -1310,7 +2226,6 @@ ZCS_COPIES = [
 ]
 LAB_COPIES = [
     ("入力 03a〜03e (TA / TC / TC 上位足切替 48 欄 / TD / TE)", 'var string G_TA = "03a · TA 5分足 FVG 吸収 (ACC-5A)"', "制限 ON で最大が最低未満の設定はエラーで停止する", None),
-    ("TA の 5分足の確定済みの値 (labC1 / labO1 / labH2 / labL2)", "float labC1 = close[1]", "float labL2 = low[2]", None),
     ("TC の状態・設定 (tcS / tcCfg。lt → ltb)", "var lt.TcState tcS = lt.tcNew()", "tcxB1B0, tcxB1B1, tcxB1B2, tcxB1B3, tcxB2S0", "ltb"),
     ("TD の設定の表示文字列 tdSetTxt", "// TD で使った設定 (検証表示用)", '(tdHfRev15 ? " 15分" : "")', None),
     ("型 LbTev / LbDtW / LbDt", "// タイミング 1 個 (成立足 = 0 本目)", "    int   raEnd               // 取り消した反転待ちの元の期限", None),
@@ -1319,13 +2234,13 @@ LAB_COPIES = [
     ("TE の関数 (f_teInSeg / f_teNear / f_teWave / f_teWaveInit / f_teApHit / f_teDtNg)",
      "// LAB-14 (TE 5分基準): DoubleTripleTopBottomXAU の f_inSeg / f_wave / f_waveInit / f_dtNg と同じ判定", "    g.tf == 0 and g.side == -1 and not (g.lvl - g.tMid", None),
     ("f_tcPName", "f_tcPName(int p) =>", '    p == 0 ? "帯→フラット"', None),
-    ("f_lbTim (その確定 5分足で新しく成立した合図: e.eBar == bar_index)", "// タイミング: 方向・種類が合い、未使用・待機の開始以後・有効期限内の最新の位置 (-1 = なし)。", "                r := i", None),
-    ("(B4) TA FVG 吸収 (期限 → 吸収 → 新しい FVG。字下げ +4)", "    if not na(lbFvUp)", "lbFvDn := LbFvg.new(st.fvSeq, -1, bar_index, high, labL2)", "ind4"),
-    ("(B4) TC 合図の取り出し (字下げ +4)", '    for d = 0 to 1\n        string tcTx = ""', "array.push(lbTevs, LbTev.new(st.tSeq, 2, d == 0 ? -1 : 1, bar_index", "ind4"),
-    ("(B4) TE 短期 DTB (字下げ +4)", "    // TE: 短期 DTB (5分 / 15分基準・実体ベース)。", "    st.nTE += (teDetL ? 1 : 0) + (teDetS ? 1 : 0)", "ind4"),
-    ("(B4) TD 1分合図の取り出し (字下げ +4)", "    // TD: この確定 5分足の中の 1分合図", '                 str.format_time(tq, "HH:mm", syminfo.timezone) + " [" + tdSetTxt + "]"))', "ind4"),
-    ("(B4) 古い合図を外す", "    int ne0 = array.size(lbTevs)", "    st.maxTevs := math.max(st.maxTevs, array.size(lbTevs))", None),
+    ("f_lbTim (その確定 5分足で新しく成立した合図: e.eBar == bar_index → b5i)", "// タイミング: 方向・種類が合い、未使用・待機の開始以後・有効期限内の最新の位置 (-1 = なし)。", "                r := i", "r"),
+    ("(B4) TA FVG 吸収 (期限 → 吸収 → 新しい FVG。字下げ +4)", "    if not na(lbFvUp)", "lbFvDn := LbFvg.new(st.fvSeq, -1, bar_index, high, labL2)", "ind4r"),
+    ("(B4) TE 短期 DTB (字下げ +4)", "    // TE: 短期 DTB (5分 / 15分基準・実体ベース)。", "    st.nTE += (teDetL ? 1 : 0) + (teDetS ? 1 : 0)", "ind4r"),
+    ("(B4) TD 1分合図の取り出し (字下げ +4)", "    // TD: この確定 5分足の中の 1分合図", '                 str.format_time(tq, "HH:mm", syminfo.timezone) + " [" + tdSetTxt + "]"))', "ind4r"),
+    ("(B4) 古い合図を外す", "    int ne0 = array.size(lbTevs)", "    st.maxTevs := math.max(st.maxTevs, array.size(lbTevs))", "r"),
 ]
+REN5_COPIES = ("Zone の関数 (f_zaUse〜f_zsMaIdx: 登録・索引・f_zcGid・f_zsOk・f_zsFvgSide)", "Zone の登録・更新・失効ブロック (LAB register + ZB の帯・索引。字下げも同じ)")
 
 
 def z2_diffs(s, zcs):
@@ -1343,7 +2258,7 @@ def z2_diffs(s, zcs):
         "ZCS Select 区間 (zaUse1 = zsN00 ... 必要な種類・時間足)": [
             ("bool zaUse3 = zsN02\n", "bool zaUse3 = zsN02\nbool zaUse4 = zsN26        // ZCTS-2: ZA-2H (ZA の tf 3)\n"
              "bool zaUse5 = zsN27        // ZCTS-2: ZA-8H (tf 4)\nbool zaUse6 = zsN28        // ZCTS-2: ZA-12H (tf 5)\n")],
-        "取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター・hlRun)": [(za_old, za_new)],
+        "取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター)": [(za_old, za_new)],
         "ZC_GN / EPS / dsZone / ZC_M1": [('"ZF-iFVG-W")', '"ZF-iFVG-W",\n     "ZA-2H", "ZA-8H", "ZA-12H")')],
         "Zone の状態配列 (zcMa〜zcMaUnk)": [
             ("var array<int>    lbAccLast  = array.new_int(3, na)",
@@ -1425,20 +2340,37 @@ def static():
     check("S strategy() の約定設定: pyramiding 0・確定足で 1 回・process_orders_on_close false (成行は次の足の始値)・手数料 0・スリッページ 0・1 単位・"
           "初期資金 10000・証拠金 0・dynamic_requests true", all(w in head for w in want), str([w for w in want if w not in head]))
     z2 = z2_diffs(s, zcs)
+    z3 = {"import (ライブラリ・別名 ltb)": [("import sekine3310/LabTimingXAU/2 as ltb", "import sekine3310/LabTimingXAU/3 as ltb")],
+          "取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター)": [
+              ("float zbMa2 = ta.ema(close, zbLen2)\n", "float zbMa2 = na      // ZCTS-3: 5分足 EMA (5分足の評価の中で ta.ema(close, zbLen2)) は下の B5 で受け取り、"
+               "5分足を処理する足で入れる\n")]}
     for name, a, b in ZCS_COPIES:
-        x, y = blk(s, a, b), blk(zcs, a, b)
-        subs = z2.get(name, [])
+        y = blk(zcs, a, b)
+        x = blk(s, "import sekine3310/LabTimingXAU/3 as ltb", "import sekine3310/LabTimingXAU/3 as ltb") if name == "import (ライブラリ・別名 ltb)" else blk(s, a, b)
+        subs = z2.get(name, []) + z3.get(name, [])
         ok_s = all(y.count(o) == 1 for o, _ in subs)
         for o, n_ in subs:
             y = y.replace(o, n_)
-        check("S 写し (ZCS と byte 一致" + (f"。ZCTS-2 の意図した差分 {len(subs)} 箇所だけ違う" if subs else "") + "): " + name,
+        if name == "import (ライブラリ・別名 ltb)":
+            x = x.split("  //")[0]
+            y = y.split("  //")[0]
+        if name in REN5_COPIES:
+            y = ren5(y)
+        check("S 写し (ZCS と byte 一致" + (f"。ZCTS-2 / 3 の意図した差分 {len(subs)} 箇所だけ違う" if subs else "") +
+              ("。ZCTS-3: 5分足の値への置き換え (bar_index / time / time_close / open / high / low / close → b5i / b5t / b5tc / b5o / b5h / b5l / b5c) だけ違う"
+               if name in REN5_COPIES else "") + "): " + name,
               ok_s and x == y and len(y) > 30, f"{len(x)} {len(y)}")
     for name, a, b, op in LAB_COPIES:
         y = blk(lab, a, b)
-        y = ltb(y) if op == "ltb" else ind4(ltb(y)) if op == "ind4" else y
-        x = blk(s, (ltb(a) if op else a) if op != "ind4" else "    " + a.replace("\n", "\n    "), b)
-        check("S 写し (ZoneComboLabXAU と byte 一致" + ("、字下げ +4" if op == "ind4" else "、lt → ltb" if op else "") + "): " + name, x == y and len(y) > 30,
-              f"{len(x)} {len(y)}")
+        y = ltb(y) if op == "ltb" else ind4(ren5(ltb(y))) if op == "ind4r" else ren5(y) if op == "r" else y
+        if name.startswith("入力 03a〜03e"):
+            # ZCTS-3 (intended): tcHtfOn defaults to OFF (the fixed timeframes work by default) and the TC judgement time input follows it
+            o_ = blk(lab, "tcHtfOn = input.bool(", "OFF: 上のパターンごとの時間足を使う。\")")
+            n_ = blk(s, "tcHtfOn = input.bool(", "途中 STB (15秒足の確定) はどちらも同じ。\")")
+            y = y.replace(o_, n_) if y.count(o_) == 1 and n_.startswith("tcHtfOn = input.bool(false,") and "tcWhen = input.string(TC_WHEN_X" in n_ else "x"
+        x = blk(s, (ltb(a) if op == "ltb" else a) if op != "ind4r" else "    " + a.replace("\n", "\n    "), ren5(b) if op in ("r", "ind4r") else b)
+        check("S 写し (ZoneComboLabXAU と byte 一致" + ("、字下げ +4" if op == "ind4r" else "、lt → ltb" if op == "ltb" else "") +
+              ("。ZCTS-3: 5分足の値への置き換えだけ違う" if op in ("r", "ind4r") else "") + "): " + name, x == y and len(y) > 30, f"{len(x)} {len(y)}")
     # ZCTS-1b: the TE setting stop = Lab's 5-minute stop gated by cTE; the 15-minute stop is not copied (intended difference, fixed here)
     lab_stop = blk(lab, "if teMxUse5 and teMx5 < teD5", 'runtime.error("ZCL TE: 15分基準の最大離れ幅').split("\n")
     my_stop = blk(s, "if cTE and teMxUse5 and teMx5 < teD5", 'runtime.error("ZCL TE: 5分基準の最大離れ幅').split("\n")
@@ -1448,53 +2380,74 @@ def static():
           and "teMx15 < teD15" not in code and len(lab_stop) == 4, str(my_stop))
     # the timing block = exactly the Lab copies + the gates + the tcStep call + the tmNow extraction
     tb = between(s, TB, TE_)
-    pieces = [ind4(ltb(blk(lab, a, b))) for _, a, b, op in LAB_COPIES[10:14]] + [blk(lab, *LAB_COPIES[14][1:3])]
+    named = {n_: (a, b) for n_, a, b, _ in LAB_COPIES}
+    pieces = [ind4(ren5(ltb(blk(lab, *named[n_])))) for n_ in ("(B4) TA FVG 吸収 (期限 → 吸収 → 新しい FVG。字下げ +4)", "(B4) TE 短期 DTB (字下げ +4)",
+                                                                  "(B4) TD 1分合図の取り出し (字下げ +4)")] + [ren5(blk(lab, *named["(B4) 古い合図を外す"]))]
     rest = tb
     for p_ in pieces:
         rest = rest.replace(p_, "@", 1)
     rest_lines = [ln for ln in rest.split("\n") if ln.strip() and not ln.strip().startswith("//")]
-    want_rest = ["    array<bool> tmNow = array.new_bool(8, false)", "    if cTA", "@", "    if cTC",
-                 "        array<int> tcSigT = ltb.tcStep(tcS, tcCfg, tcQ15, tcQ30, tcQ60, tcQ5, tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)",
-                 "@", "    if cTE", "@", "    if cTD", "@", "@", "    for kd = 1 to 4", "        for s = 0 to 1",
-                 "            array.set(tmNow, (kd - 1) * 2 + s, f_lbTim(kd, s == 0 ? 1 : -1) >= 0)"]
-    lab_call = re.sub(r"\s+", " ", blk(lab, "    array<int> tcSigT = lt.tcStep(", "tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)"))
-    check("S タイミングの処理 = Lab (B4) の写し 5 つ + 選んだものだけの if + TC の呼び出し + tmNow (= Lab の f_lbTim) だけ。TC の呼び出しは Lab と同じ関数・同じ引数の並び "
-          "(下位足 15秒 / 30秒 / 1分 → TcLtf、5分 → TcCur、上位足 8 値)",
-          rest_lines == want_rest and "lt.tcStep(tcS, tcCfg, lt.TcLtf.new(tq15t" in lab_call and "lt.TcCur.new(tq5t" in lab_call
-          and lab_call.endswith("tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)"), str(rest_lines))
+    want_rest = ["    array<bool> tmNow = array.new_bool(8, false)", "    if cTA and d5", "@", "    if cTE and d5", "@", "    if cTD and d5", "@", "@",
+                 "    for kd = 1 to 4", "        for s = 0 to 1",
+                 "            array.set(tmNow, (kd - 1) * 2 + s, d5 and kd != 2 and f_lbTim(kd, s == 0 ? 1 : -1) >= 0)"]
+    check("S タイミングの処理 (5分基準) = Lab (B4) の写し 4 つ (TA / TE / TD・古い合図を外す。5分足の値への置き換えだけ) + 選んだものだけ・d5 だけの if + tmNow "
+          "(= Lab の f_lbTim。TA / TE / TD だけ)。TC は Lab の 5分足ごとの取り出しを写さず、チャート足ごとの「ZCTS tc」(ltb.tcStepC) に置き換えた",
+          rest_lines == want_rest, str(rest_lines))
+    cb = between(s, CB, CE)
+    cb_code = [ln.strip() for ln in cb.split("\n") if ln.strip() and not ln.strip().startswith("//")]
+    check("S ZCTS-3 TC (チャート足ごと): ltb.tcStepC に TcState / TcCfg (Lab と同じ)・15秒 / 30秒 / 1分 / 5分の TcLtf・チャート足の長さ・上位足 8 値 (Lab と同じ並び) を渡し、"
+          "方向ごとに 2 パターンの遅い成立時刻を tcNow (0 LONG = BUY / 1 SHORT = SELL) に入れるだけ。発注は (2) の 1 か所 (TC だけの別経路の発注なし)",
+          "array<int> tcPk   = d5 and not tcSw ? ltb.tcPeekC(tcS, tcCfg) : array.new_int(4, na)" in cb_code and cb_code[2] == "if cTC" and " ".join(cb_code[3:5]) ==
+          "array<int> tcSigT = tcSw ? ltb.tcStepX(tcS, tcXs, tcCfg, tcQ15, tcQ30, tcQ60, tcQ300, tcW15, tcW30, tcW60, tcW300, ZC_CMS, tcH1t, tcH1b, tcH1n, "
+          "tcH2t, tcH2b, tcH2n, tcHc, tcHcn) : ltb.tcStepC(tcS, tcCfg, tcQ15, tcQ30, tcQ60, tcQ300, ZC_CMS, tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)"
+          and "array.set(tcNow, d == 0 ? 1 : 0, tq)" in cb and "strategy." not in cb and "lt.tcStep(tcS, tcCfg" in blk(lab, "    array<int> tcSigT = lt.tcStep(", "tcHc, tcHcn)"),
+          str(cb_code[:3]))
     # TC acquisition: same functions / timeframes / options as Lab
     lab_code = "\n".join(ap.strip_comment(x) for x in lab.split("\n"))
     lt_req = re.findall(r"request\.security_lower_tf\(syminfo\.tickerid, \"(\w+)\", lt\.(\w+)\(", re.sub(r"\n\s+", " ", lab_code))
     my_req = re.findall(r"request\.security_lower_tf\(syminfo\.tickerid, \"(\w+)\", ltb\.(\w+)\(", re.sub(r"\n\s+", " ", code))
     check("S TC / TD の下位足取得は Lab と同じ時間足・同じ関数 (15S tcEvt15 / 30S tcEvt / 1 tcEvt / 1 tdSig)・ignore_invalid_timeframe = true。"
           "上位足は tcHtfTf で ltb.htfBand() (lookahead_on。8 値を UDT TcHtf に詰める)。TD の引数は Lab と同じ",
-          lt_req == my_req == [("15S", "tcEvt15"), ("30S", "tcEvt"), ("1", "tcEvt"), ("1", "tdSig")] and code.count("ignore_invalid_timeframe = true") == 4
+          lt_req == [("15S", "tcEvt15"), ("30S", "tcEvt"), ("1", "tcEvt"), ("1", "tdSig")] and my_req == [("15S", "tcEvt15"), ("1", "tdSig")]
+          and re.findall(r'request\.security_lower_tf\(syminfo\.tickerid, "(\w+)", (f_tcCurX?Req)\(\)', code) ==
+          [("30S", "f_tcCurReq"), ("1", "f_tcCurReq"), ("15S", "f_tcCurXReq"), ("30S", "f_tcCurXReq"), ("1", "f_tcCurXReq")]
+          and "[t, ms, mb, o, sp, dp, l1, l2, h20, w20, h9, w9, tc, ss, ma, mz] = ltb.tcEvt()" in code and code.count("ignore_invalid_timeframe = true") == 7
           and "tcHt := request.security(syminfo.tickerid, tcHtfTf, f_tcHtfReq(), lookahead = barmerge.lookahead_on)" in code
           and "[h1t, h1b, h1n, h2t, h2b, h2n, hc, hcn] = ltb.htfBand()" in code
           and re.sub(r"\s+", " ", blk(lab, "lt.tdSig(tdKPer", "ignore_invalid_timeframe = true)")).split("lt.tdSig")[1]
-          == re.sub(r"\s+", " ", blk(s, "ltb.tdSig(tdKPer", "ignore_invalid_timeframe = true)")).split("ltb.tdSig")[1], str(my_req))
+          == re.sub(r"\s+", " ", blk(s, '"1", ltb.tdSig(tdKPer', "ignore_invalid_timeframe = true)")).split("ltb.tdSig")[1]
+          and re.sub(r"\s+", " ", blk(s, "f_tdReq() =>", "td15Mode == TD_DECEL, tdHfUse")).split("ltb.tdSig(")[1].replace("[d0, t0, s0] = ", "")
+          .startswith("tdKPer, tdDPer, tdSlow, tdUpLv, tdLoLv, tdReachN, tdMinMv, td5Mid, td5Mode == TD_DECEL, td15Use, td15Mid, td15Mode == TD_DECEL"),
+          str(my_req))
     check("S TE の 15分足は request しない (Lab LAB-15 で 15分基準は登録しない。labTe15T / labTe15B / labTe15t = na)",
           "float labTe15T = na" in code and "int   labTe15t = na" in code and '"15", [math.max(open[1]' not in code)
-    check("S import は Lab と同じライブラリ、別名 ltb (写しのローカル変数 lt と同名にしない)。lt. は残っていない",
-          "\nimport sekine3310/LabTimingXAU/2 as ltb " in s and not re.search(r"\blt\.", code) and "int   lt = " in code)
+    check("S import は Lab と同じライブラリの /3 (= /2 + tcStepC / tcPeekC / tcUses)、別名 ltb (写しのローカル変数 lt と同名にしない)。lt. は残っていない",
+          "\nimport sekine3310/LabTimingXAU/3 as ltb " in s and not re.search(r"\blt\.", code) and "int   lt = " in code)
     # requests: count, the gate around each, tuple total
     lines = code.split("\n")
     flags = []
     for i, ln in enumerate(lines):
         if re.search(r"request\.\w+\(", ln):
             j = i - 1
-            while not lines[j].startswith("if "):
+            while not re.match(r"^\s*(if|else if|else)\b", lines[j]) or len(lines[j]) - len(lines[j].lstrip()) >= len(ln) - len(ln.lstrip()) and not \
+                    lines[j].lstrip().startswith(("if ", "else")):
                 j -= 1
-            flags.append(lines[j][3:].strip())
+            k = j
+            while lines[k].startswith(" "):
+                k -= 1
+            flags.append(lines[k].strip())
     n_req = len(re.findall(r"request\.\w+\(", code))
     flat_code = re.sub(r"=\n\s+request", "= request", code)
     tup = [len(m.split(",")) for m in re.findall(r"^\s+\[([\w, ]+)\] = request\.", flat_code, re.M)]
-    single = len(re.findall(r"^\s+\w+ := request\.", code, re.M))
-    check("S request 28 件 (上限 40): ZA 6 (1H / 4H / D / 2H / 8H / 12H) + ZB-1m 1 + ZC 4 + ZD 4 + ZF 4 + ZG 3 + フィルター 1 + TC 4 + TD 1。どれも if <必要 / 選択> の中。"
-          "タプル要素 ZC 16 + ZD 12 + ZF 24 + TC 20 + 16 + 16 + TD 3 = 107、単独の戻り値 12 (ZA の UDT 6・ZB-1m・ZG 3・フィルター UDT・TC 上位足 UDT) = 119 (上限 127)",
-          n_req == 28 and flags == ["zaUse1", "zaUse2", "zaUse3", "zaUse4", "zaUse5", "zaUse6", "zbUse1", "zcUse1", "zcUse2", "zcUse3", "zcUse4", "zdUse1", "zdUse2", "zdUse3", "zdUse4",
-                                    "zfUse1", "zfUse2", "zfUse3", "zfUse4", "zgUse1", "zgUse4", "zgUseD", "fbUse", "cTC", "cTC", "cTC", "cTC", "cTD"]
-          and sum(tup) == 107 and single == 12, f"{n_req} {flags} {tup} {single}")
+    single = n_req - len(tup)
+    want_flags = ["if zaUse1", "if zaUse2", "if zaUse3", "if zaUse4", "if zaUse5", "if zaUse6", "if zbUse1", "if zcUse1", "if zcUse2", "if zcUse3", "if zcUse4",
+                  "if zdUse1", "if zdUse2", "if zdUse3", "if zdUse4", "if zfUse1", "if zfUse2", "if zfUse3", "if zfUse4", "if zgUse1", "if zgUse4", "if zgUseD",
+                  "if fbUse", "if hlRun"] + ["if cTC"] * 7 + ["if cTC and tcSw"] * 6 + ["if cTD and hlRun and barstate.isconfirmed"] * 2
+    check("S request 39 件 (上限 40。ZCTS-3 で +11: 5分足 B5 1・TC の上位足扱い 30秒 / 1分 / 5分 3・TD の秒チャート用 1・切替時点の 15秒 / 30秒 / 1分 / 5分 6)。"
+          "どれも if <必要 / 選択> の中 (TC は時間足ごとにチャート足との長さで 下位足配列 / チャート自身 / 上位足のどれか 1 つ)。タプル要素 75 (ZC 16 + ZD 12 + ZF 24 + "
+          "TC 15秒 20 + TD 3。TC 30秒 / 1分の下位足は UDT の配列に変更)、単独の戻り値 25 (ZA の UDT 6・ZB-1m・ZG 3・フィルター・TC 上位足・B5・TC TcCur 3・TD・"
+          "TC 30秒 / 1分の UDT 配列 2・切替時点 6) = 100 (上限 127)",
+          n_req == 39 and flags == want_flags and sum(tup) == 75 and single == 25 and sum(tup) + single <= 127, f"{n_req} {flags} {tup} {single}")
     lg = "\n".join(ap.strip_comment(x) for x in logic_text(s).split("\n"))
     check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 1 か所、strategy.exit は profit / loss (ティック) 1 か所、"
           "strategy.close / cancel なし",
@@ -1511,7 +2464,8 @@ def static():
     shared_l = [k for k in mi if k in li]
     check("S 入力の初期値: ZCS と同じ名前の入力 (Zone・値幅 X 15・離脱 5 ドル / 30 分・発注開始・助走 6000・フィルター) は ZCS と同じ、Lab と同じ名前の入力 "
           "(TA / TC / TD / TE の詳細・タイミングの選択 cTA OFF / cTC ON / cTE ON / cTD OFF・結合 OR) は Lab と同じ。待機本数 N 初期 6・LONG / SHORT とも有効",
-          len(shared_z) >= 75 and all(mi[k] == zi[k] for k in shared_z) and len(shared_l) >= 100 and all(mi[k] == li[k] for k in shared_l)
+          len(shared_z) >= 75 and all(mi[k] == zi[k] for k in shared_z) and len(shared_l) >= 100
+          and all(mi[k] == li[k] for k in shared_l if k != "tcHtfOn") and mi["tcHtfOn"] is False and li["tcHtfOn"] is True and mi["tcWhen"] == "TC_WHEN_X" and 'TC_WHEN_X = "切替時点 (前の足の確定で判定)"' in s
           and all(k in shared_l for k in ("cTA", "cTC", "cTE", "cTD", "cTim")) and mi["ztN"] == 6 and mi["ztUseL"] and mi["ztUseS"],
           f"{len(shared_z)} {len(shared_l)} {[k for k in shared_z if mi[k] != zi[k]]} {[k for k in shared_l if mi[k] != li[k]]}")
     labels = re.findall(r'input\.\w+\([^,]+, "([^"]+)"', code)
@@ -1522,17 +2476,21 @@ def static():
           all(w in s for w in ("Zone 条件", "タイミング", "N = ", "接触 \" + str.format_time(u.wTime", "成立済み", "未成立", "待機開始", "期限切れ", "発注",
                                 "約定", "見送り", "チャートに読み込まれた足だけの診断値。Deep Backtesting の取引一覧・成績とは対象期間が違う")) and code.count("table.new(") == 1)
     # git status
-    mine = {"ZoneConfluenceTimingStrategyXAU.pine", "tests/zcts_sim.py", "ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md"}
+    mine = {"ZoneConfluenceTimingStrategyXAU.pine", "tests/zcts_sim.py", "ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md", "LabTimingXAU.pine"}
     try:
         stt = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
         lines_ = [x for x in stt.split("\n") if x.strip() and "__pycache__" not in x]
         other = [x for x in lines_ if not (x[:2] in ("??", " M", "M ", "MM", "A ") and x[3:] in mine)]
-        check("S git status: 追加・変更はこのストラテジーの 3 ファイルだけ (ZCS・ZCR・ZoneComboLab ほか既存ファイルは 1 バイトも変更なし)", not other, str(lines_))
+        check("S git status: 追加・変更はこのストラテジーの 3 ファイルとライブラリ LabTimingXAU.pine (/3 の追加分) だけ (ZCS・ZCR・ZoneComboLab ほか既存ファイルは 1 バイトも変更なし)",
+              not other, str(lines_))
     except Exception as ex:        # noqa: BLE001
         check("S git status", False, repr(ex))
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--image":
+        image_case(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "60")
+        return
     seeds = [int(x) for x in sys.argv[1:]] or [1, 2, 3, 4, 5, 6, 7, 8]
     static()
     timing_smoke()
@@ -1544,9 +2502,20 @@ def main():
         check("ZA-" + name, ok, det)
     za2_off_same_as_old()
     za2_htf_unconfirmed()
+    for name, ok, det in zcts3_cases():
+        check(name, ok, det)
+    lib_cases()
+    libx_cases()
+    zcts3_random(seeds[:4])
+    zcts3_same_as_old()
+    zcts3_causality()
+    for path, mark, tf_s, side in IMAGE_CASES:
+        found, _ = image_case(path, mark, tf_s, quiet=True)
+        check(f"IMG 丸付き画像 {mark} ({tf_s}秒): {side} の TC が成立", any(dr == side for _, dr, _ in found), str(found))
     random_vs_oracle(seeds)
     causality()
     mutations()
+    lib_mutations()
     bad = 0
     for name, ok, det in RESULTS:
         print(("PASS " if ok else "FAIL ") + name + ("" if ok else "  " + det))

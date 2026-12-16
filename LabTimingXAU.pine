@@ -9,6 +9,9 @@
 //   ・Lab の下位足・現在足の取得結果 (tq15* / tq30* / tq60* / tq5*) → TcLtf / TcCur のフィールド
 //  取得 (request.security / request.security_lower_tf) は Lab 側で行い、その式の中で tcEvt / tcEvt15 / htfBand / tdSig を呼ぶ。
 //  設定入力・Zone 接触後の待機・SL / TP・注文処理は Lab 側のまま。
+//  ZCTS-3 (/3): チャート足 (15秒 / 30秒 / 1分 / 5分) ごとの TC 処理 tcStepC、期限ちょうどの確認 tcPeekC、切替時点の判定 tcEvtX / TcX / tcXNew / tcStepX、
+//   TC が使う時間足の判定 tcUses を追加 (追加分は末尾の「ZCTS-3」の区間)。/2 の export の関数・型の動作は同じ (内部関数 f_tcSeqRun に
+//   引数 incl を足し、/2 の tcStep からは false = 従来どおりで呼ぶ)。ZoneComboLabXAU・ZCS は /2 のままでよい。
 // ============================================================================
 
 //@version=6
@@ -739,7 +742,7 @@ f_tcGen(TcState tsx, TcCfg tcg) =>
 //  パターン p・方向 d のイベントを上位足の区間ごとに成立時刻順に処理する (単体版 f_seqRun と同じ。区間は独立)。
 //  処理できるのはこの 5分足の終了より前の時刻 (それより後・ちょうどのイベントは次の 5分足で処理) で、上位足の帯が分かっているもの。
 //  合図のうち、この 5分足の開始以上・終了未満に成立したものだけを tsx.sigT に残す
-f_tcSeqRun(TcState tsx, TcCfg tcg, int p, int d) =>
+f_tcSeqRun(TcState tsx, TcCfg tcg, int p, int d, bool incl) =>
     int bit = d == 0 ? 1 : 2
     array<int> blocked = array.new_int()
     int guard = 0
@@ -754,7 +757,7 @@ f_tcSeqRun(TcState tsx, TcCfg tcg, int p, int d) =>
                 int te = array.get(tsx.eT, e)
                 int sgE = 0
                 int bE = 0
-                bool known = te < time_close
+                bool known = incl ? te <= time_close : te < time_close
                 if known and tcg.htfOn
                     if na(tsx.hFront) or te >= tsx.hFront
                         known := false
@@ -833,7 +836,7 @@ f_tcSeqRun(TcState tsx, TcCfg tcg, int p, int d) =>
                 int m = d == 0 ? ms : mb
                 if p == 0 and mid and f_tcClrOn(tsx, tcg, i) and not na(array.get(tsx.pcT, d * 4 + i)) and array.get(tsx.pcT, d * 4 + i) == t
                     m := 0
-                if f_tcSeqEvt(tsx, tcg, p, d, j, i, t, m, b) and t >= time and t < time_close
+                if f_tcSeqEvt(tsx, tcg, p, d, j, i, t, m, b) and t >= time and (incl ? t <= time_close : t < time_close)
                     int q = p * 2 + d
                     array.set(tsx.sigT, q, na(array.get(tsx.sigT, q)) ? t : math.max(array.get(tsx.sigT, q), t))
 
@@ -902,8 +905,258 @@ export tcStep(TcState s, TcCfg c, TcLtf q15, TcLtf q30, TcLtf q60, TcCur q5, int
     f_tcGen(s, c)
     for p = 0 to 1
         for d = 0 to 1
-            f_tcSeqRun(s, c, p, d)
+            f_tcSeqRun(s, c, p, d, false)
     s.sigT
+
+// ============================================================================
+// ZCTS-3 (/3 で追加。上の /2 の関数は 1 文字も変えていない): チャート足 (15秒 / 30秒 / 1分 / 5分) ごとの TC 処理
+// ============================================================================
+//  f_tcGen (確定 5分足ごと) をチャート足ごとへ一般化したもの。時間足 i の入力 = 開始時刻がこのチャート足の [time, time_close) にある足
+//  (チャート足より短い足は request.security_lower_tf の配列、同じ足はチャート自身の 1 本、長い足はその足が始まるチャート足でだけ 1 本)。
+//  15秒足の行 (q15 の H / L / C / TC) = このチャート足の中の 15秒足。開始判定・途中 STB・揃え方・消去・時間制限は f_tcStart / f_tcClose /
+//  f_tcSeqRun をそのまま使う。チャート足より長い時間足 (span) の対象足は、次のチャート足以降もその対象足の終了 (開始 + 足の長さ、
+//  次の同時間足の開始の早い方) まで 15秒足の途中 STB を続ける (tsx.cx に記録した対象足の開始と一致する間だけ)。
+//  チャート足以下の時間足は f_tcGen と同じ終了 (開始 + 足の長さ・次に取得できた同時間足の開始・チャート足の終了の最も早い時刻)。
+f_tcGenC(TcState tsx, TcCfg tcg, TcLtf q300, int cMs) =>
+    int n15 = na(tsx.q15) ? 0 : na(tsx.q15.t) ? 0 : array.size(tsx.q15.t)
+    for i = 0 to 3
+        if f_tcNeed(tsx, tcg, i)
+            TcLtf q  = i == 0 ? tsx.q15 : i == 1 ? tsx.q30 : i == 2 ? tsx.q60 : q300
+            int   nb = na(q) ? 0 : na(q.t) ? 0 : array.size(q.t)
+            int   li = i == 0 ? 15000 : i == 1 ? 30000 : i == 2 ? 60000 : 300000
+            bool  span = li > cMs
+            // (a) span: 前のチャート足で始まった対象足の続き (この足で同時間足の新しい足が始まる前まで)
+            float cur = array.get(tsx.cx, i * 15)
+            if span and n15 > 0 and not na(cur) and cur < time
+                int e1 = int(cur) + li
+                if nb > 0
+                    e1 := math.min(e1, array.get(q.t, 0))
+                for r = 0 to n15 - 1
+                    if r >= 0 and r < n15
+                        int tr = array.get(tsx.q15.t, r)
+                        if tr >= cur and tr < e1 and array.get(tsx.q15.TC, r) <= e1
+                            f_tcClose(tsx, tcg, i, int(cur), r)
+            // (b) このチャート足で始まった対象足: 開始判定 → その対象足の中で確定した 15秒足の途中 STB
+            for j = 0 to nb - 1
+                if j >= 0 and j < nb
+                    int s0 = array.get(q.t, j)
+                    int e0 = s0 + li
+                    if not span
+                        e0 := math.min(e0, time_close)
+                    if j + 1 < nb
+                        e0 := math.min(e0, array.get(q.t, j + 1))
+                    f_tcStart(tsx, tcg, i, s0, array.get(q.ms, j), array.get(q.mb, j), array.get(q.o, j), array.get(q.sp, j), array.get(q.dp, j),
+                         array.get(q.l1, j), array.get(q.l2, j), array.get(q.h20, j), array.get(q.w20, j), array.get(q.h9, j), array.get(q.w9, j),
+                         array.get(q.tc, j), array.get(q.ss, j), array.get(q.ma, j), array.get(q.mz, j))
+                    for r = 0 to n15 - 1
+                        if r >= 0 and r < n15
+                            int tr = array.get(tsx.q15.t, r)
+                            if tr >= s0 and tr < e0 and array.get(tsx.q15.TC, r) <= e0
+                                f_tcClose(tsx, tcg, i, s0, r)
+
+// @function ZCTS-3: チャート足 1 本分の TC 処理 (tcStep と同じ「上位足の取り込み → イベント生成 → パターン・方向ごとの処理」をチャート足ごとに)。
+//  q15 / q30 / q60 / q300 = 開始がこのチャート足の中にある各時間足の足 (q15 は 15秒足の H / L / C / TC も)、cMs = チャート足の長さ (ms)。
+//  戻り値 = このチャート足の [time, time_close) に成立した合図: パターン × 方向 (p * 2 + d、d 0 SELL / 1 BUY) の最新成立時刻 (なしは na)。
+//  成立の判定はこのチャート足の確定時点までに確定したデータだけで行い、time_close ちょうどのイベントは次のチャート足で処理する (tcStep と同じ)
+export tcStepC(TcState s, TcCfg c, TcLtf q15, TcLtf q30, TcLtf q60, TcLtf q300, int cMs, int h1t, int h1b, int h1n, int h2t, int h2b, int h2n,
+     int hc, int hcn) =>
+    s.q15 := q15
+    s.q30 := q30
+    s.q60 := q60
+    if c.htfOn
+        f_tcHtfPut(s, c, h2n, h2t, h2b, true)
+        f_tcHtfPut(s, c, h1n, h1t, h1b, true)
+        f_tcHtfPut(s, c, hcn, hc, na, false)
+        if not na(hcn) and (na(s.hNcur) or hcn > s.hNcur)
+            s.hNcur := hcn
+        if not na(hc) and (na(s.hFront) or hc > s.hFront)
+            s.hFront := hc
+        while array.size(s.merged) > 0
+            f_tcRequeueSeg(s, c, array.shift(s.merged))
+    for q = 0 to 3
+        array.set(s.sigT, q, na)
+    f_tcGenC(s, c, q300, cMs)
+    for p = 0 to 1
+        for d = 0 to 1
+            f_tcSeqRun(s, c, p, d, false)
+    s.sigT
+
+// @function ZCTS-3: このチャート足の確定時刻 time_close ちょうどに確定した下位足 (15秒足の確定で成立する途中 STB) のイベントで、今の状態から
+//  合図が揃うか (パターン × 方向 = p * 2 + d の成立時刻 time_close、なしは na)。状態は変えない (写しの上で試すだけ。同じイベントは次の
+//  チャート足の tcStepC が通常どおり処理する)。同じ時刻の開始判定 (次の足の始値が必要 = 先読み) と、同じ時刻の確定帯による消去
+//  (次の足のデータで届く) は含めない。ZCTS が待機の期限ちょうどのチャート足で「成立時刻 <= 期限」の合図を受け付けるために使う
+export tcPeekC(TcState s, TcCfg c) =>
+    array<int> r = array.new_int(4, na)
+    TcState x = s.copy()
+    x.cdT    := array.copy(s.cdT)
+    x.sgLast := array.copy(s.sgLast)
+    x.slSeg  := array.copy(s.slSeg)
+    int n = array.size(s.eT)
+    for p = 0 to 1
+        for d = 0 to 1
+            int bit = d == 0 ? 1 : 2
+            for i = 0 to 3
+                for e = 0 to n - 1
+                    if e >= 0 and e < n and array.get(s.eP, e) == p and array.get(s.eG, e) == 1 and array.get(s.eSub, e) == 0 and array.get(s.eR, e) == i and
+                         array.get(s.eT, e) == time_close and int(array.get(s.eDone, e) / bit) % 2 == 0
+                        int te = array.get(s.eT, e)
+                        int sg = 0
+                        int b  = na
+                        bool ok = true
+                        if c.htfOn
+                            if na(x.hFront) or te >= x.hFront
+                                ok := false
+                            else
+                                [sg1, b1, st1] = f_tcHtfInfo(x, c, te)
+                                ok := st1 == 0 and not na(b1)
+                                sg := nz(sg1, -1)
+                                b  := b1
+                        if ok
+                            int j = f_tcSlotFor(x, c, p, d, sg)
+                            if f_tcSeqEvt(x, c, p, d, j, i, te, d == 0 ? array.get(s.eMS, e) : array.get(s.eMB, e), b)
+                                array.set(r, p * 2 + d, te)
+    r
+
+// ============================================================================
+// ZCTS-3 (/3): 「切替時点」の判定 (前の足 P の確定で、次の足 N の開始判定を行う)
+// ============================================================================
+// @function 足 P の確定時点で作る「次の足 N の開始判定データ」(tcEvt と同じ 16 値。違いは N の始値の代わりに P の終値を使うことだけ)。
+//  [N の開始時刻 = P の time_close, SELL mask, BUY mask, P の終値, P の帯, P の STB 方向, LINE1 / LINE2 の開始値, 直前 20 本 / 9 本の高値・安値,
+//   P の time_close, 開始時の帯, 「フラット→帯」の端の線 mask]。N の値は一切使わない
+export tcEvtX() =>
+    [okP, st, d1, d2, sd, l1s, l2s, d1s, d2s, hh20, ll20, hh9, ll9, l1, l2, sb] = f_satsPrep()
+    float o = close
+    [ms, mb, stS, sdS, sbS] = f_evt(o, okP, st, d1, d2, sd, l1s, l2s, d1s, d2s, hh20, ll20, hh9, ll9)
+    float stP = okP ? st : na
+    float sdP = sd
+    [ma, mz] = f_edgeMask(okP ? l1 : na, l2, sb, d1, d2, sd, d1s, d2s, sdS)
+    [time_close, ms, mb, o, stP, sdP, l1s, l2s, hh20, ll20, hh9, ll9, time_close, stS, ma, mz]
+
+// @type 切替時点の判定の状態 (時間足ごとに直近の切替時点の開始時刻と mask)
+export type TcX
+    array<int> t
+    array<int> ms
+    array<int> mb
+
+// @function TcX を作る (var で 1 個持つ)
+export tcXNew() =>
+    TcX.new(array.new_int(4, na), array.new_int(4, 0), array.new_int(4, 0))
+
+//  切替時点の開始判定 (f_tcStart から「対象足の開始 (途中 STB の文脈)」を除いたもの。P の確定帯 → 開始イベント → 「フラット→帯」の帯と線)
+f_tcXStart(TcState tsx, TcCfg tcg, TcX xs, int i, int t, int ms, int mb, float stP, int tcP, float stS, int ma, int mz) =>
+    bool useA = f_tcUseP(tsx, tcg, 0, i)
+    bool useB = f_tcUseP(tsx, tcg, 1, i)
+    if useA and not na(stP) and not na(tcP)
+        f_tcEmit(tsx, tcg, 0, tcP, 0, i, 0, int(stP), 0, t)
+    if useA
+        f_tcEmit(tsx, tcg, 0, t, 1, i, 1, nz(ms), nz(mb), t)
+    if useB
+        if not na(tcP)
+            f_tcBandObs(tsx, tcg, i, tcP, stP)
+        f_tcBandObs(tsx, tcg, i, t, stS)
+        f_tcBandStart(tsx, tcg, i, t, stS, nz(ma), nz(mz))
+    array.set(xs.t, i, t)
+    array.set(xs.ms, i, nz(ms))
+    array.set(xs.mb, i, nz(mb))
+
+f_tcBit4(int m) =>
+    nz(m) % 8 >= 4 ? 4 : 0
+
+//  f_tcGenC の切替時点版: 時間足ごとに、切替時点のデータ w (P の確定が (time, time_close] の足) と、このチャート足で始まった足 q を時刻順に処理する。
+//  w: 線の転換・開始時の帯を P の終値で判定した開始イベント (成立時刻 = P の確定時刻)。q: 途中 STB の文脈 (N の始値から) と、始値でしか
+//  判定できない STB の開始時の転換 (mask 4) だけの開始イベント (既存どおり始値で判定)。15秒足の途中 STB は f_tcGenC と同じ
+f_tcGenX(TcState tsx, TcCfg tcg, TcX xs, TcLtf q300, TcLtf w15, TcLtf w30, TcLtf w60, TcLtf w300, int cMs) =>
+    int n15 = na(tsx.q15) ? 0 : na(tsx.q15.t) ? 0 : array.size(tsx.q15.t)
+    for i = 0 to 3
+        if f_tcNeed(tsx, tcg, i)
+            TcLtf q  = i == 0 ? tsx.q15 : i == 1 ? tsx.q30 : i == 2 ? tsx.q60 : q300
+            TcLtf w  = i == 0 ? w15 : i == 1 ? w30 : i == 2 ? w60 : w300
+            int   nb = na(q) ? 0 : na(q.t) ? 0 : array.size(q.t)
+            int   nw = na(w) ? 0 : na(w.t) ? 0 : array.size(w.t)
+            int   li = i == 0 ? 15000 : i == 1 ? 30000 : i == 2 ? 60000 : 300000
+            bool  span = li > cMs
+            float cur = array.get(tsx.cx, i * 15)
+            if span and n15 > 0 and not na(cur) and cur < time
+                int e1 = int(cur) + li
+                if nb > 0
+                    e1 := math.min(e1, array.get(q.t, 0))
+                for r = 0 to n15 - 1
+                    if r >= 0 and r < n15
+                        int tr = array.get(tsx.q15.t, r)
+                        if tr >= cur and tr < e1 and array.get(tsx.q15.TC, r) <= e1
+                            f_tcClose(tsx, tcg, i, int(cur), r)
+            int a = 0
+            int j = 0
+            int guard = 0
+            while (a < nw or j < nb) and guard < 200
+                guard += 1
+                if a < nw and (j >= nb or array.get(w.t, a) <= array.get(q.t, j))
+                    f_tcXStart(tsx, tcg, xs, i, array.get(w.t, a), array.get(w.ms, a), array.get(w.mb, a), array.get(w.sp, a), array.get(w.tc, a),
+                         array.get(w.ss, a), array.get(w.ma, a), array.get(w.mz, a))
+                    a += 1
+                else
+                    int s0 = array.get(q.t, j)
+                    int e0 = s0 + li
+                    if not span
+                        e0 := math.min(e0, time_close)
+                    if j + 1 < nb
+                        e0 := math.min(e0, array.get(q.t, j + 1))
+                    bool sx = not na(array.get(xs.t, i)) and array.get(xs.t, i) == s0
+                    int  ms = array.get(q.ms, j)
+                    int  mb = array.get(q.mb, j)
+                    f_tcCtxStart(tsx, tcg, i, s0, array.get(q.o, j), array.get(q.sp, j), array.get(q.dp, j), array.get(q.l1, j), array.get(q.l2, j),
+                         array.get(q.h20, j), array.get(q.w20, j), array.get(q.h9, j), array.get(q.w9, j), true,
+                         nz(ms) + (sx ? array.get(xs.ms, i) : 0), nz(mb) + (sx ? array.get(xs.mb, i) : 0))
+                    if f_tcUseP(tsx, tcg, 0, i)
+                        f_tcEmit(tsx, tcg, 0, s0, 1, i, 1, f_tcBit4(ms), f_tcBit4(mb), s0)
+                    if f_tcUseP(tsx, tcg, 1, i)
+                        f_tcBandStart(tsx, tcg, i, s0, array.get(q.ss, j), f_tcBit4(array.get(q.ma, j)), f_tcBit4(array.get(q.mz, j)))
+                    for r = 0 to n15 - 1
+                        if r >= 0 and r < n15
+                            int tr = array.get(tsx.q15.t, r)
+                            if tr >= s0 and tr < e0 and array.get(tsx.q15.TC, r) <= e0
+                                f_tcClose(tsx, tcg, i, s0, r)
+                    j += 1
+
+// @function ZCTS-3「切替時点」のチャート足 1 本分の TC 処理。q15..q300 = 開始がこのチャート足の中にある足 (tcStepC と同じ)、w15..w300 = 確定時刻が
+//  (time, time_close] の足 P の tcEvtX。このチャート足の確定時刻ちょうどのイベント (P の確定・15秒足の確定) もこのチャート足で処理し、
+//  [time, time_close] に成立した合図の最新の成立時刻を返す (パターン × 方向)
+export tcStepX(TcState s, TcX xs, TcCfg c, TcLtf q15, TcLtf q30, TcLtf q60, TcLtf q300, TcLtf w15, TcLtf w30, TcLtf w60, TcLtf w300, int cMs,
+     int h1t, int h1b, int h1n, int h2t, int h2b, int h2n, int hc, int hcn) =>
+    s.q15 := q15
+    s.q30 := q30
+    s.q60 := q60
+    if c.htfOn
+        f_tcHtfPut(s, c, h2n, h2t, h2b, true)
+        f_tcHtfPut(s, c, h1n, h1t, h1b, true)
+        f_tcHtfPut(s, c, hcn, hc, na, false)
+        if not na(hcn) and (na(s.hNcur) or hcn > s.hNcur)
+            s.hNcur := hcn
+        if not na(hc) and (na(s.hFront) or hc > s.hFront)
+            s.hFront := hc
+        while array.size(s.merged) > 0
+            f_tcRequeueSeg(s, c, array.shift(s.merged))
+    for q = 0 to 3
+        array.set(s.sigT, q, na)
+    f_tcGenX(s, c, xs, q300, w15, w30, w60, w300, cMs)
+    for p = 0 to 1
+        for d = 0 to 1
+            f_tcSeqRun(s, c, p, d, true)
+    s.sigT
+
+// @function ZCTS-3: 時間足 i (0 15秒 / 1 30秒 / 2 1分 / 3 5分) を TC がどこかで使うか (選択した設定・上位足切替の欄から。取得を選んだ足だけにするため)
+//  i = 4: 15秒足の行 (途中 STB) が要るか (15秒を使う、または「帯→フラット」がどれかの時間足を使う)
+export tcUses(TcCfg c, int i) =>
+    TcState s0 = na
+    bool r = false
+    if i < 4
+        r := f_tcNeed(s0, c, i)
+    else
+        r := f_tcNeed(s0, c, 0)
+        for k = 0 to 3
+            if f_tcUseP(s0, c, 0, k)
+                r := true
+    r
 
 // ============================================================================
 // TD ストキャスMTF (Lab LAB-19 の写し。入力を引数にしただけ。1分足のコンテキストで request.security_lower_tf から呼ぶ)
