@@ -18,6 +18,8 @@ is set from the bar's `sig`); that sub-block is checked against the Lab text byt
      for arming, starting a wait or ordering (old zones kept) / the TE setting stop only for the used 5-minute base with TE selected
   H. ZCTS-1c: unusable evidence is not used for contacts either (no lock from an unusable candidate, a lock of only unusable evidence is
      released, a partly unusable AND lock waits for the departure)
+  ZA. ZCTS-2: ZA 2H / 8H / 12H = evidence IDs 26..28 (static: requests / UDT / ID tables; N fixed cases; equal to 8c942f6 with them OFF;
+     the same registration rule as 1H / 4H / D; an unconfirmed HTF bar changes nothing before it is confirmed)
   K. causality: a run on the first half == the first half of the full run; fills only at the next bar's open
   X. mutations of the logic that the checks must catch
 
@@ -46,8 +48,12 @@ TB, TE_ = "    // ==== ZCTS timing (begin) ====", "    // ==== ZCTS timing (end)
 M1, M5 = 60_000, 300_000
 T0 = zr.T0
 MT = 0.01
-GN = zs.GN
+GN = zs.GN + ["ZA-2H", "ZA-8H", "ZA-12H"]       # ZCTS-2: evidence IDs 26 / 27 / 28 = ZA tf 3 / 4 / 5
 GI = {n: i for i, n in enumerate(GN)}
+NEW_G = (26, 27, 28)
+GATE = dict(zs.GATE)
+GATE.update({f"zaUse{k}": [f"f{k}{x}" for x in "ulia"] for k in (4, 5, 6)})
+OLD_REV = "8c942f6"         # ZCTS-1c: the version before ZCTS-2 (results with the new IDs OFF must be the same)
 KINDS = ["TA", "TC", "TE", "TD"]
 RESULTS = []
 COVER = {}
@@ -101,7 +107,7 @@ class MBroker(zs.TVBroker):
 
 # ----------------------------------------------------------------------------------------------------------------
 def sel_inputs(zones, comb="OR", tims=("TC",), tim="OR"):
-    out = {f"zsN{g:02d}": False for g in range(26)}
+    out = {f"zsN{g:02d}": False for g in range(29)}
     for n in zones:
         out[f"zsN{GI[n]:02d}"] = True
     out.update(zsComb=comb, cTim=tim)
@@ -166,12 +172,13 @@ class Runner:
                    labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="")
         scratch = dict(env)
         exec(compile(ap.Translator().translate(ap.logical_lines(between(s, SB, SE))), "<sel>", "exec"), scratch)
-        self.need = {k: scratch[k] for k in zs.GATE}
+        self.need = {k: scratch.get(k, False) for k in GATE}       # (an old version has no zaUse4..6)
         self.need.update({k: scratch[k] for k in ("zeUse", "zeUse4", "zeUseD")})
         self.env = env
         self.feeds_all = feeds_all
         self.bi = -1
         self.hist = []
+        self.zone_hist = []
         self.chk_n = self.chk_bad = self.anom = 0
         self.tm_hist = []
         self.prev = []
@@ -194,7 +201,11 @@ class Runner:
         for f in zr.FEEDS:
             if f not in zs.ZE_SRC:
                 e[f] = None if not f.startswith("zgPk") else ""
-        for flag, names in zs.GATE.items():
+        for flag, names in GATE.items():
+            for f in names:
+                if f != "zbMa1" and not f.startswith("zgPk"):
+                    e[f] = None
+        for flag, names in GATE.items():
             if self.need[flag] or self.feeds_all:
                 for f in names:
                     if f != "zbMa1":
@@ -208,8 +219,9 @@ class Runner:
         e["__first__"] = False
         self.prev.append(b)
         self.hist.append({u.d: ustate(u) for u in e["ztUs"]})
+        self.zone_hist.append(self.zones())
         if not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
-            want = [False] * 26     # the precheck (f_ztFeedChk at the start of the bar) == the states the copied register block set on this bar
+            want = [False] * len(e["ztBadG"])     # the precheck (f_ztFeedChk at the start of the bar) == the states the copied register block set on this bar
             for k in range(4):
                 want[9 + k] = e["lbZdStat"][k] in (8, 9)
             for k in range(2):
@@ -228,6 +240,16 @@ class Runner:
 
     def __getitem__(self, k):
         return self.env[k]
+
+    def zones(self):
+        """the active zones after this bar, as tests/zcs_sim.py's ZCR-9 snapshots (ZB excluded)"""
+        out = []
+        for g, ix in enumerate(self.env["zsIx"]):
+            if g in (3, 4):
+                continue
+            for z in ix.z:
+                out.append((z.id, z.gid, z.sub, z.tb, z.tt, z.inv, z.typ, z.tf))
+        return sorted(out)
 
     def u(self, d):
         return next(x for x in self.env["ztUs"] if x.d == d)
@@ -512,7 +534,15 @@ def prm_of(r):
     return dict(r.inp)
 
 
+def uses_new(r):
+    return any(r.inp.get(f"zsN{g}") for g in NEW_G)
+
+
 def snaps_of(bars, r):
+    """the zone set after every bar for the oracle: ZCR-9's (tests/zcs_sim.py) when only IDs 0..25 are selected; with a new ZA timeframe
+    (26..28, not in ZCR-9) the strategy's own zones (their registration rule is checked separately: N2 the same as ZA-1H / 4H / D)"""
+    if uses_new(r):
+        return r.zone_hist
     return zs.zcr_snaps(bars, r.need, prm_of(r))
 
 
@@ -524,6 +554,24 @@ def run_and_oracle(bars, zones, comb="OR", tims=("TC",), tim="OR", ov=None, src=
 
 # ----------------------------------------------------------------------------------------------------------------
 # random data
+def add_newza(bars):
+    """ZCTS-2: feeds of the new ZA timeframes (as delivered: the confirmed 4 values) made from the existing ones with other prices:
+    2H (f4*) = 1H + 3, 8H (f5*) = 4H - 2, 12H (f6*) = D + 1.5 (box IDs and forming flags as the source)"""
+    for b in bars:
+        for src, dst, off in ((1, 4, 3.0), (2, 5, -2.0), (3, 6, 1.5)):
+            for x in "ia":
+                if f"f{src}{x}" in b:
+                    b[f"f{dst}{x}"] = b[f"f{src}{x}"]
+            for x in "ul":
+                if b.get(f"f{src}{x}") is not None:
+                    b[f"f{dst}{x}"] = round(b[f"f{src}{x}"] + off, 2)
+    return bars
+
+
+NEW_SETUPS = [(["ZA-2H"], "OR"), (["ZA-2H", "ZA-8H"], "AND"), (["ZA-1H", "ZA-2H", "ZA-12H"], "AND"), (["ZA-8H", "ZA-12H", "ZC-D"], "OR"),
+              (["ZA-2H", "ZC-1H"], "AND"), (["ZA-12H", "ZA-D", "ZB-5m"], "AND"), (["ZA-8H", "ZA-4H"], "OR"), (["ZA-2H", "ZA-8H", "ZA-12H", "ZC-4H"], "AND")]
+
+
 def add_sig(bars, seed, p=0.06):
     rnd = random.Random(seed * 13 + 7)
     for b in bars:
@@ -541,7 +589,7 @@ OVS = [dict(), dict(zsX=5, zcDepW=3.0, zcDepMin=15, ztN=3), dict(zsX=10, zHalf=1
 def random_setup(seed, j=0):
     """setup j (0..2) of a seed: zones (k = 1..5 evidence IDs), AND / OR, timings, AND / OR, overrides"""
     rnd = random.Random(seed * 101 + j * 17 + 3)
-    k = [[1, 2, 3], [2, 3, 4], [2, 3, 5], [1, 2, 3], [2, 4, 3], [3, 2, 1]][seed % 6][j]
+    k = [[1, 2, 3], [2, 3, 4], [2, 3, 5], [1, 2, 3], [2, 4, 3], [3, 2, 1]][seed % 6][j % 3]
     pool = POOL if (seed + j) % 4 else list(range(26))
     if j == 2 and seed % 2 == 0:
         pool, k = [3, 4, 5, 6, 7, 8], 3 + seed % 4 // 2      # AND of 3 / 4 among ZB / ZC (dense)
@@ -549,10 +597,13 @@ def random_setup(seed, j=0):
     comb = "AND" if (seed + j) % 3 or (j == 2 and seed % 2 == 0) else "OR"
     tims = tuple(sorted(rnd.sample(KINDS, rnd.choice([1, 2, 2, 3, 4])), key=KINDS.index))
     tim = "AND" if (seed + j) % 2 else "OR"
+    if j == 3:      # ZCTS-2: the new ZA timeframes (single / AND 2 / AND 3+ / OR / with other kinds)
+        zones, comb = NEW_SETUPS[seed % len(NEW_SETUPS)]
     return zones, comb, tims, tim, OVS[6] if j == 1 and seed % 3 == 0 else OVS[(seed + j) % 6]
 
 
 SNAP_CACHE = {}
+RANDOM_REF = {}
 
 
 def add_anom(bars, seed):
@@ -572,7 +623,7 @@ def add_anom(bars, seed):
 
 
 def random_case(seed, src=None, n5=2000, j=0):
-    bars = add_anom(add_sig(zs.zcs_bars(seed, n5), seed), seed)
+    bars = add_newza(add_anom(add_sig(zs.zcs_bars(seed, n5), seed), seed))
     zones, comb, tims, tim, ov = random_setup(seed, j)
     r = Runner(zones, comb, tims, tim, ov, src=src).run(bars)
     key = (seed, n5, tuple(sorted(r.need.items())), r.inp["zHalf"], r.inp["zcMax"], r.inp["zbWarm1"])
@@ -594,7 +645,8 @@ def next_open(bars, k):
 
 def random_vs_oracle(seeds):
     tot = {}
-    for seed, j in [(sd, jj) for sd in seeds for jj in range(3)]:
+    zok, zdet = True, ""
+    for seed, j in [(sd, jj) for sd in seeds for jj in range(4)]:
         bars, setup, r, orc = random_case(seed, j=j)
         ok, det = compare(r, orc)
         cn = r.counts()
@@ -621,9 +673,22 @@ def random_vs_oracle(seeds):
         tot["chk_n"] = tot.get("chk_n", 0) + r.chk_n
         tot["chk_bad"] = tot.get("chk_bad", 0) + r.chk_bad
         tot["anom"] = tot.get("anom", 0) + r.anom
+        if uses_new(r):
+            tot["new_wait"] = tot.get("new_wait", 0) + sum(c["wait"] for c in cn.values())
+            tot["new_ord"] = tot.get("new_ord", 0) + sum(c["ord"] for c in cn.values())
+            tot["new_zones"] = tot.get("new_zones", 0) + sum(r["zcNZone"][g] for g in NEW_G)
+        elif zok:
+            ref = RANDOM_REF.get((seed, j))
+            if ref is None:
+                ref = zs.zcr_snaps(bars, r.need, prm_of(r))
+            if r.zone_hist != ref:
+                k_ = next(i for i, (a_, b_) in enumerate(zip(r.zone_hist, ref)) if a_ != b_)
+                zok, zdet = False, f"seed {seed}-{j} bar {k_}: {r.zone_hist[k_][:3]} vs {ref[k_][:3]}"
         check(f"C 乱数 seed {seed}-{j} == オラクル ({setup[0]} {setup[1]} / {setup[2]} {setup[3]} / {setup[4]})", ok and len(r.hist) == len(bars),
               f"counts={cn} trades={len(tr)} | {det}")
-    need = dict(ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, sk6=1, badon=3, anom=200, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
+    check("C 新しい根拠 (ZA-2H / 8H / 12H) を選ばない乱数系列では、毎足の有効 Zone (ID・根拠 ID・向き・帯・iFVG) が ZCR-9 の Zone (tests/zcs_sim.py の写し) と一致 "
+          "(根拠 ID 0..25 の範囲は不変)", zok, zdet)
+    need = dict(new_wait=20, new_ord=5, new_zones=20, ct=150, wait=100, exp=40, rel=3, sat=40, ord=25, fill=25, sk0=2, sk1=3, sk3=5, sk6=1, badon=3, anom=200, trades=25, tp=8, sl=8, and_wait=20, and3_wait=5, timand_sat=5)
     check("C 乱数系列の合計で各機能が使われている (接触・待機開始・期限切れ・Zone 失効で解除・成立・発注・約定・見送り (待機中・保有中・フィルター・データ異常)・TP / SL・"
           "AND 2 根拠以上 / 3 根拠以上の待機・タイミング AND の成立)、約定はすべて発注した足の次の (有効な) 足の始値",
           all(tot.get(k, 0) >= v for k, v in need.items()) and tot["fill_next_open"] == tot["fill"],
@@ -950,6 +1015,149 @@ def fixed_suite(src=None):
     return res
 
 
+def za2_cases(src=None):
+    """ZCTS-2: ZA 2H / 8H / 12H (evidence IDs 26 / 27 / 28)"""
+    res = []
+
+    def ck(name, ok, det=""):
+        res.append((name, bool(ok), det))
+
+    def run(zones, bars, comb="OR", tims=("TC",), tim="OR", ov=None, **kw):
+        return Runner(zones, comb, tims, tim, ov, src=src, **kw).run(bars)
+
+    def orc_ok(r, bars, zones, comb="OR", tims=("TC",), tim="OR"):
+        return compare(r, oracle(bars, prm_of(r), snaps_of(bars, r), zones, comb, tims, tim))
+
+    L = ("TC", 1)
+    rows = [UP, TOUCH, UP, (4308, 4309, 4307, 4308), UP]
+    sig = {3: [L]}
+    b2h = zr.za(3, 4300.0, 4290.0, 11)                 # ZA-2H box: upper edge 4298..4302 (sub 1), lower 4288..4292 (sub -1)
+    b8h = zr.za(4, 4301.0, 4280.0, 12)                 # ZA-8H upper 4299..4303
+    b12 = zr.za(5, 4300.5, 4270.0, 13)                 # ZA-12H upper 4298.5..4302.5
+    b1h = zr.za(0, 4299.5, 4260.0, 14)                 # ZA-1H upper 4297.5..4301.5
+    cases = [("単独 ZA-2H", ["ZA-2H"], "OR", b2h, (tk(4298), P02)),
+             ("単独 ZA-8H", ["ZA-8H"], "OR", b8h, (tk(4299), tk(4303))),
+             ("単独 ZA-12H", ["ZA-12H"], "OR", b12, (tk(4298.5), tk(4302.5))),
+             ("2 根拠 AND ZA-2H × ZA-8H (共通 4299〜4302)", ["ZA-2H", "ZA-8H"], "AND", zr.merge(b2h, b8h), (tk(4299), P02)),
+             ("3 根拠 AND ZA-2H × ZA-8H × ZA-12H (共通 4299〜4302)", ["ZA-2H", "ZA-8H", "ZA-12H"], "AND", zr.merge(b2h, b8h, b12), (tk(4299), P02)),
+             ("4 根拠 AND ZA-1H × ZA-2H × ZA-8H × ZC-D (既存のアキュム・別の種類と。共通 4299〜4301.5)", ["ZA-1H", "ZA-2H", "ZA-8H", "ZC-D"], "AND",
+              zr.merge(b1h, b2h, b8h, zr.zc(2, 1, 4300.0)), (tk(4299), tk(4301.5))),
+             ("OR ZA-8H と ZA-12H (終値に近い上端 = ZA-8H の 4303)", ["ZA-8H", "ZA-12H"], "OR", zr.merge(b8h, b12), (tk(4299), tk(4303)))]
+    for nm, zones, comb, feeds, band in cases:
+        bb = rows_bars(rows, feeds, sig=sig)
+        r = run(zones, bb, comb)
+        ok, det = orc_ok(r, bb, zones, comb)
+        ck(f"N1 {nm}: 武装帯 {band[0] * MT:.2f}〜{band[1] * MT:.2f}・接触で待機・TC で発注 (次の始値で約定)。オラクルと一致", r.hist[0][1][3:6] == (True,) + band
+           and r.u(1).nWait == 1 and len(r.mkts()) == 1 and len(r.trades()) == 1 and ok, f"{r.hist[:3]} {r.trades()} {det}")
+    # the evidence IDs of the new zones and no misjudgment as FVG / iFVG / ZG
+    r = run(["ZA-2H", "ZA-8H", "ZA-12H"], rows_bars([UP], zr.merge(b2h, b8h, b12)), "OR")
+    zz = r.zones()
+    lowb = zr.za(3, 4330.0, 4300.0, 21)               # lower edge 4298..4302 (sub -1), upper 4328..4332
+    rl = run(["ZA-2H"], rows_bars([UP], lowb))
+    ck("N2 新しい Zone の根拠 ID は ZA-2H = 26 / ZA-8H = 27 / ZA-12H = 28 (種類 0 = ZA・tf 3 / 4 / 5・各箱の上辺 / 下辺)、索引も 26..28 (iFVG の 22..25 の読み替えを受けない)。"
+       "通常 FVG の向きの条件を受けない: 箱の下辺 (sub = −1) にも LONG で武装",
+       sorted((z[1], z[6], z[7], z[2]) for z in zz) == [(26, 0, 3, -1), (26, 0, 3, 1), (27, 0, 4, -1), (27, 0, 4, 1), (28, 0, 5, -1), (28, 0, 5, 1)]
+       and [len(r["zsIx"][g].z) for g in (26, 27, 28)] == [2, 2, 2] and list(r["zcNZone"])[26:] == [2, 2, 2] and sum(list(r["zcNZone"])[:26]) == 0
+       and rl.hist[0][1][3:6] == (True, tk(4298), P02), f"{zz} {rl.hist}")
+    # the number of boxes per timeframe is independent (8H keeps 2, 2H / 12H keep 1)
+    f0 = zr.merge(zr.za(3, 4400.0, 4390.0, 1), zr.za(4, 4410.0, 4395.0, 1), zr.za(5, 4420.0, 4405.0, 1))
+    fl = {2: zr.merge(zr.za(3, 4380.0, 4370.0, 2), zr.za(4, 4385.0, 4375.0, 2), zr.za(5, 4386.0, 4376.0, 2)),
+          4: zr.merge(zr.za(3, 4360.0, 4350.0, 3), zr.za(4, 4365.0, 4355.0, 3), zr.za(5, 4366.0, 4356.0, 3))}
+    r = run(["ZA-2H", "ZA-8H", "ZA-12H"], rows_bars([UP] * 5, f0, feeds=fl), "OR", ov=dict(zaKeep5=2))
+    cnt = {g: sum(1 for z in r.zones() if z[1] == g) for g in NEW_G}
+    ctr8 = sorted({z[3] for z in r.zones() if z[1] == 27})
+    ck("N3 箱数・保持・失効は時間足ごとに独立: 8H だけ箱数 2 → 8H は最新 2 箱 (4 Zone)、2H・12H は最新 1 箱 (2 Zone)。古い箱の辺は外れる",
+       cnt == {26: 2, 27: 4, 28: 2} and r["st"].nAccOut == 2 + 4 + 4 and len(ctr8) == 4 and min(ctr8) == tk(4353), f"{cnt} {r['st'].nAccOut} {ctr8}")
+    # the same registration rule as the existing timeframes: ZA-1H feeds given as ZA-2H -> the same zones (ID / band / edge) and the same trades
+    bars = add_sig(zs.zcs_bars(3, 1500), 3)
+    for src_k, dst_k, old_n, new_n in ((1, 4, "ZA-1H", "ZA-2H"), (2, 5, "ZA-4H", "ZA-8H"), (3, 6, "ZA-D", "ZA-12H")):
+        b2 = []
+        for b in bars:
+            c_ = {k: v for k, v in b.items() if not re.match(r"f[1-6][ulia]$", k)}
+            for x in "ulia":
+                if f"f{src_k}{x}" in b:
+                    c_[f"f{dst_k}{x}"] = b[f"f{src_k}{x}"]
+            b2.append(c_)
+        ra = run([old_n, "ZC-D"], bars, "OR", tims=("TC", "TE"))
+        rb = run([new_n, "ZC-D"], b2, "OR", tims=("TC", "TE"))
+        g0, g1, t0, t1 = src_k - 1, 26 + dst_k - 4, src_k - 1, dst_k - 1
+        rel = [[(z[0], g1 if z[1] == g0 else z[1], z[2], z[3], z[4], z[5], z[6], t1 if (z[6] == 0 and z[7] == t0) else z[7]) for z in h] for h in ra.zone_hist]
+        ck(f"N4 登録の規則が既存と同じ: {old_n} の取得値を {new_n} に与えると、毎足の Zone (根拠 ID・tf だけ読み替え)・武装・接触・待機・取引が一致",
+           rel == rb.zone_hist and ra.hist == rb.hist and ra.trades() == rb.trades() and sum(len(h) for h in rb.zone_hist) > 100 and len(ra.trades()) > 0,
+           f"{len(ra.trades())} {len(rb.trades())}")
+    return res
+
+
+def za2_off_same_as_old():
+    """ZCTS-2: with the new IDs OFF the results equal the version before (8c942f6), on the random setups (records / trades / counts / zones)"""
+    try:
+        old = subprocess.run(["git", "show", f"{OLD_REV}:ZoneConfluenceTimingStrategyXAU.pine"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    except Exception as ex:        # noqa: BLE001
+        check("ZA-K 追加 3 足 OFF で修正前 (8c942f6) と一致", False, repr(ex))
+        return
+    bad, n, ntr = [], 0, 0
+    for seed in (1, 2, 3, 4, 5, 6):
+        for j in (0, 1, 2):
+            bars = add_newza(add_anom(add_sig(zs.zcs_bars(seed, 1500), seed), seed))
+            zones, comb, tims, tim, ov = random_setup(seed, j)
+            rn = Runner(zones, comb, tims, tim, ov).run(bars)
+            ro = Runner(zones, comb, tims, tim, ov, src=old).run(bars)
+            n += 1
+            ntr += len(rn.trades())
+            if not (rn.hist == ro.hist and rn.trades() == ro.trades() and rn.counts() == ro.counts() and rn.zone_hist == ro.zone_hist):
+                bad.append((seed, j))
+    check("ZA-K 追加 3 足を OFF にした設定は修正前 (8c942f6) と一致 (乱数 6 系列 × 3 設定: 毎足の武装・接触・待機・成立済み、取引、診断件数、有効 Zone)",
+          not bad and n == 18 and ntr > 10, f"{bad} trades={ntr}")
+
+
+def za2_htf_unconfirmed():
+    """ZCTS-2: a model of the request (f_acConfirmed's [1] in the HTF + lookahead_on): a 5m bar inside HTF bar m receives the state of HTF
+    bar m - 1. Changing the state of the HTF bar still forming does not change anything before it is confirmed."""
+    per = 24                       # 2H = 24 five-minute bars
+    rnd = random.Random(77)
+    n_htf = 30
+    states = []
+    aid, up, lo = 1, 4300.0, 4290.0
+    for m in range(n_htf):
+        if m % 5 == 0:
+            aid += 1
+            up, lo = 4300.0 + rnd.uniform(-8, 8), 4290.0 + rnd.uniform(-8, 8)
+        states.append((round(up, 2), round(lo, 2), aid, 1 if m % 5 < 3 else 0))
+
+    def bars_of(st_):
+        out = []
+        rnd2 = random.Random(5)
+        p = 4310.0
+        for i in range(n_htf * per):
+            o = p
+            c = round(o + rnd2.uniform(-4, 4), 2)
+            h, l = round(max(o, c) + rnd2.uniform(0, 3), 2), round(min(o, c) - rnd2.uniform(0, 3), 2)
+            b = dict(t=T0 + i * M5, o=o, h=h, l=l, c=c, sig={("TC", 1)} if i % 7 == 0 else set())
+            m = i // per
+            if m >= 1:
+                u_, l_, a_, f_ = st_[m - 1]
+                b.update(f4u=u_, f4l=l_, f4i=a_, f4a=f_)
+            out.append(b)
+            p = c
+        return out
+    base = bars_of(states)
+    r0 = Runner(["ZA-2H"], "OR", ("TC",), "OR").run(base)
+    ok_all, n_chk = True, 0
+    for m in (6, 12, 21):
+        st2 = list(states)
+        st2[m] = (st2[m][0] + 25.0, st2[m][1] - 30.0, st2[m][2] + 1000, 1 - st2[m][3])
+        r1 = Runner(["ZA-2H"], "OR", ("TC",), "OR").run(bars_of(st2))
+        cut = (m + 1) * per          # the first 5m bar of HTF bar m + 1 receives HTF bar m's state
+        same = r0.hist[:cut] == r1.hist[:cut] and r0.zone_hist[:cut] == r1.zone_hist[:cut] and \
+            [t for t in r0.trades() if t[3] < cut] == [t for t in r1.trades() if t[3] < cut]
+        changed = r0.zone_hist[cut:] != r1.zone_hist[cut:]
+        ok_all &= same and changed
+        n_chk += 1
+    check("ZA-K 未確定の上位足 (形成中の 2H 足) の値を変えても、その足が確定するまでの Zone 採用・武装・接触・待機・取引は同じ (確定した後の足からは変わる)。"
+          "取得のモデル = 上位足側の [1] + lookahead_on で、5分足は直前に確定した上位足の値だけを受け取る",
+          ok_all and n_chk == 3 and r0.counts()[1]["wait"] > 0 and len(r0.trades()) > 0, f"{r0.counts()}")
+
+
 def settings_cases():
     """ZCTS-1b (3): the TE setting stop only when TE is selected (5-minute base); the unused 15-minute base never stops the script"""
     bars = rows_bars([UP, TOUCH, UP], BASE, sig={3: [("TC", 1)]})
@@ -1014,7 +1222,7 @@ MUTATIONS = [
     ("接触中でも武装する", "if not bad and not u.on\n                if f_ztBest(u, cT)", "if not bad\n                if f_ztBest(u, cT)"),
     ("Zone の失効で待機を解除しない", "            if u.w and f_ztGone(u)", "            if false and f_ztGone(u)"),
     ("LONG で上端が最も低い候補を選ぶ", "r := ct > u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)", "r := ct < u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)"),
-    ("FVG の接近条件 (終値が FVG の外) を外す", "    g < 15 or g > 18 or (d == 1 ? c > z.tt : c < z.tb)", "    true"),
+    ("FVG の接近条件 (終値が FVG の外) を外す", "    not array.get(ZS_FVG, g) or (d == 1 ? c > z.tt : c < z.tb)", "    true"),
     ("離脱時間を外す", "if dist >= zcDepT or time_close - u.outT >= zcDepMs", "if dist >= zcDepT"),
     ("SL / TP の値幅を 2 倍にする", "profit = zsXT, loss = zsXT", "profit = zsXT * 2, loss = zsXT"),
     ("上位足フィルターを見ない", "not f_zsFbOk(u.d) ? 3 : -1", "false ? 3 : -1"),
@@ -1032,6 +1240,10 @@ MUTATIONS = [
      "            if m > 0\n                int j = f_zsLower(ix, l - ix.maxW)"),
     ("ZCTS-1c C3: 接触の帯の置き直しで異常な候補も使う", "    [cl, ct, bd ? 3 : ma ? 2 : ok and cl <= ct ? 1 : 0]", "    [cl, ct, ma ? 2 : ok and cl <= ct ? 1 : 0]"),
     ("ZCTS-1c C4: 異常な根拠だけに由来する接触中を解除しない", "        else if allB\n", "        else if false\n"),
+    ("ZCTS-2: 新しい ZA の根拠 ID を 0..2 にする", "array<int>  ZS_ZAG = array.from(0, 1, 2, 26, 27, 28)", "array<int>  ZS_ZAG = array.from(0, 1, 2, 0, 1, 2)"),
+    ("ZCTS-2: 箱数を時間足で共有する (8H に 4H の箱数)", "k == 3 ? zaKeep4 : k == 4 ? zaKeep5 : zaKeep6", "k == 3 ? zaKeep4 : k == 4 ? zaKeep2 : zaKeep6"),
+    ("ZCTS-2: 追加の時間足を登録しない", "        for k = 0 to 5\n            int   aid = array.get(fI, k)", "        for k = 0 to 2\n            int   aid = array.get(fI, k)"),
+    ("ZCTS-2: 索引を範囲判定に戻す (g >= 22 → g - 7)", "    array.get(zsIx, array.get(ZS_IXG, g))", "    array.get(zsIx, g >= 22 ? g - 7 : g)"),
 ]
 
 
@@ -1044,7 +1256,7 @@ def mutations():
         m = src.replace(a, b, 1)
         caught = []
         try:
-            fs = fixed_suite(m)
+            fs = fixed_suite(m) + za2_cases(m)
             if not all(x[1] for x in fs):
                 caught.append("F:" + next(x[0] for x in fs if not x[1])[:14])
         except Exception as ex:        # noqa: BLE001
@@ -1116,6 +1328,88 @@ LAB_COPIES = [
 ]
 
 
+def z2_diffs(s, zcs):
+    """ZCTS-2: the intended differences from the ZCS copies (ZA 2H / 8H / 12H = evidence IDs 26..28, the ZA UDT requests, the ID tables)"""
+    za_old = blk(zcs, "float f1u = na", "    f3a := r3")
+    za_new = blk(s, "// ZCTS-2: ZA は 6 足", "[f6u, f6l, f6i, f6a] = f_zaGet(za6)")
+    return {
+        "入力 Zone (Z01〜Z02g-3)": [
+            ('var string G_ZA = "Z02a · ZA アキュム (1H / 4H / D)"', 'var string G_ZA = "Z02a · ZA アキュム (1H / 4H / D / 2H / 8H / 12H)"'),
+            ('zaKeep2 = input.int(1, "4時間足: 最新から採用する箱数", minval = 1, group = G_ZA)\n',
+             'zaKeep2 = input.int(1, "4時間足: 最新から採用する箱数", minval = 1, group = G_ZA)\n'
+             'zaKeep4 = input.int(1, "2時間足: 最新から採用する箱数", minval = 1, group = G_ZA)\n'
+             'zaKeep5 = input.int(1, "8時間足: 最新から採用する箱数", minval = 1, group = G_ZA)\n'
+             'zaKeep6 = input.int(1, "12時間足: 最新から採用する箱数", minval = 1, group = G_ZA)\n')],
+        "ZCS Select 区間 (zaUse1 = zsN00 ... 必要な種類・時間足)": [
+            ("bool zaUse3 = zsN02\n", "bool zaUse3 = zsN02\nbool zaUse4 = zsN26        // ZCTS-2: ZA-2H (ZA の tf 3)\n"
+             "bool zaUse5 = zsN27        // ZCTS-2: ZA-8H (tf 4)\nbool zaUse6 = zsN28        // ZCTS-2: ZA-12H (tf 5)\n")],
+        "取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター・hlRun)": [(za_old, za_new)],
+        "ZC_GN / EPS / dsZone / ZC_M1": [('"ZF-iFVG-W")', '"ZF-iFVG-W",\n     "ZA-2H", "ZA-8H", "ZA-12H")')],
+        "Zone の状態配列 (zcMa〜zcMaUnk)": [
+            ("var array<int>    lbAccLast  = array.new_int(3, na)",
+             "var array<int>    lbAccLast  = array.new_int(6, na)       // ZCTS-2: ZA の 6 足 (tf 0 1H / 1 4H / 2 D / 3 2H / 4 8H / 5 12H)"),
+            ("array.new_int(26, 0)     // 根拠 ID ごとの登録本数 (ZB は 0。ZF は FVG の ID 15..18 に数える)",
+             "array.new_int(29, 0)     // 根拠 ID ごとの登録本数 (ZB は 0。ZF は FVG の ID 15..18 に数える。ZCTS-2: 29 根拠)")],
+        "Zone の関数 (f_zaUse〜f_zsMaIdx: 登録・索引・f_zcGid・f_zsOk・f_zsFvgSide)": [
+            ("    k == 0 ? zaUse1 : k == 1 ? zaUse2 : zaUse3", "    k == 0 ? zaUse1 : k == 1 ? zaUse2 : k == 2 ? zaUse3 : k == 3 ? zaUse4 : k == 4 ? zaUse5 : zaUse6"),
+            ("    k == 0 ? zaKeep1 : k == 1 ? zaKeep2 : zaKeep3", "    k == 0 ? zaKeep1 : k == 1 ? zaKeep2 : k == 2 ? zaKeep3 : k == 3 ? zaKeep4 : k == 4 ? zaKeep5 : zaKeep6"),
+            ("    z.gid := z.typ == 0 ? z.tf :", "    z.gid := z.typ == 0 ? array.get(ZS_ZAG, z.tf) :"),
+            ("// 根拠 ID g (0..25) の索引\nf_zsIxOf(int g) =>\n    array.get(zsIx, g >= 22 ? g - 7 : g)",
+             "// 根拠 ID g (0..28) の索引 (ZCTS-2: 範囲判定 g >= 22 をやめて対応表 ZS_IXG。iFVG 22..25 → FVG の索引 15..18、ほかは自分の ID)\n"
+             "f_zsIxOf(int g) =>\n    array.get(zsIx, array.get(ZS_IXG, g))"),
+            ("(g < 15 or g > 18 or z.sub == d)", "(not array.get(ZS_FVG, g) or z.sub == d)"),
+            ("    g < 15 or g > 18 or (d == 1 ? c > z.tt : c < z.tb)", "    not array.get(ZS_FVG, g) or (d == 1 ? c > z.tt : c < z.tb)")],
+        "Zone の登録・更新・失効ブロック (LAB register + ZB の帯・索引。字下げも同じ)": [
+            ("array.from(f1u, f2u, f3u)", "array.from(f1u, f2u, f3u, f4u, f5u, f6u)"), ("array.from(f1l, f2l, f3l)", "array.from(f1l, f2l, f3l, f4l, f5l, f6l)"),
+            ("array.from(f1i, f2i, f3i)", "array.from(f1i, f2i, f3i, f4i, f5i, f6i)"), ("array.from(f1a, f2a, f3a)", "array.from(f1a, f2a, f3a, f4a, f5a, f6a)"),
+            ("        for k = 0 to 2\n            int   aid = array.get(fI, k)", "        for k = 0 to 5\n            int   aid = array.get(fI, k)")],
+    }
+
+
+def za2_static():
+    """ZCTS-2 static checks: the ZA requests (confirmed HTF values only), the ID tables, the 29 evidence IDs"""
+    s, zcs = read(PINE), read(ZCS)
+    code = "\n".join(ap.strip_comment(x) for x in s.split("\n"))
+    one = lambda t: re.sub(r"\s+", " ", t)        # noqa: E731
+    old_args = one(blk(zcs, 'request.security(syminfo.tickerid, "60", f_acConfirmed(', "lookahead = barmerge.lookahead_on)")).split("f_acConfirmed(")[1].split("),")[0]
+    req_body = one(blk(s, "f_zaReq() =>", "    ZaBox.new(u, l, i, a)"))
+    reqs = re.findall(r'^if (zaUse\d)\n    (za\d) := request\.security\(syminfo\.tickerid, "(\w+)",\s+f_zaReq\(\), lookahead = barmerge\.lookahead_on\)$', code, re.M)
+    check("ZA-S 取得: 6 足とも if zaUseN の中で request.security(syminfo.tickerid, 時間足, f_zaReq(), lookahead_on) (60 / 240 / D は従来の時間足、追加は 120 / 480 / 720)。"
+          "f_zaReq は上位足の式の中で f_acConfirmed (ZCS と同じ関数・同じ引数。[1] は f_acConfirmed の中だけ) の 4 値を UDT ZaBox に詰めるだけ",
+          reqs == [("zaUse1", "za1", "60"), ("zaUse2", "za2", "240"), ("zaUse3", "za3", "D"), ("zaUse4", "za4", "120"), ("zaUse5", "za5", "480"), ("zaUse6", "za6", "720")]
+          and f"[u, l, i, a] = f_acConfirmed({old_args})" in req_body and "[" not in req_body.split("=", 1)[1].replace("[u, l, i, a]", "")
+          and blk(s, "f_acConfirmed(simple int rangeLen", "    [_u[1], _l[1], _i[1], _a[1]]") == blk(zcs, "f_acConfirmed(simple int rangeLen", "    [_u[1], _l[1], _i[1], _a[1]]"),
+          str(reqs))
+    get_fn = blk(s, "f_zaGet(ZaBox b) =>", "[f6u, f6l, f6i, f6a] = f_zaGet(za6)")
+    check("ZA-S 5分足側は UDT の 4 値を取り出すだけ (履歴参照 [n] なし = 二重にずらさない。na は 4 値とも na)",
+          not re.search(r"\w\[\d", get_fn) and all(f"[f{n}u, f{n}l, f{n}i, f{n}a] = f_zaGet(za{n})" in get_fn for n in range(1, 7)))
+    env = dict(ap.make_env(ap.Broker(), []))
+    exec(compile(ap.Translator().translate(ap.logical_lines(blk(s, "f_zaGet(ZaBox b) =>", "    [u, l, i, a]"))), "<zaget>", "exec"), env)
+
+    class Box:
+        def __init__(self, u, l, i, a):
+            self.u, self.l, self.i, self.a = u, l, i, a
+    check("ZA-S f_zaGet (Python に変換して実行): 受け取った UDT の上限・下限・箱 ID・形成中フラグをそのまま返す (取得なし = na 4 つ)",
+          env["f_zaGet"](Box(4302.5, 4290.0, 1767580800001, 1)) == (4302.5, 4290.0, 1767580800001, 1) and env["f_zaGet"](None) == (None, None, None, None))
+    check("ZA-S plot は 3 本のまま (Data Window のみ)・描画は表 1 つ", len(re.findall(r"^plot\(", code, re.M)) == 3 and code.count("table.new(") == 1)
+    zn = re.findall(r'^zsN(\d\d) = input\.bool\((true|false), "([^"]+)"', code, re.M)
+    kp = re.findall(r'^zaKeep(\d) = input\.int\((\d+), "([^"]+)"', code, re.M)
+    check("ZA-S 入力: Zone 条件 29 個 (zsN00..zsN28。26 / 27 / 28 = ZA-2H / ZA-8H / ZA-12H、初期 OFF)、箱数は時間足別に 6 個 (追加 3 足も初期 1)",
+          sorted((int(a), n) for a, _, n in zn) == list(enumerate(GN)) and all(v == "false" for _, v, _ in zn)
+          and sorted((int(a), int(v)) for a, v, _ in kp) == [(k, 1) for k in range(1, 7)], f"{zn[-3:]} {kp}")
+    tabs = {}
+    for nm in ("ZS_ZAG", "ZS_IXG", "ZS_FVG"):
+        m = re.search(nm + r" = array\.from\((.*?)\)\n", code, re.S)
+        tabs[nm] = [x.strip() for x in m.group(1).replace("\n", " ").split(",")] if m else []
+    ixg = [int(x) for x in tabs["ZS_IXG"]] if tabs["ZS_IXG"] else []
+    old_ix = [g - 7 if g >= 22 else g for g in range(26)]
+    fvg = [x == "true" for x in tabs["ZS_FVG"]]
+    check("ZA-S 根拠 ID の対応表 (範囲判定の置き換え): 索引の位置 ZS_IXG は 0..25 で従来の g >= 22 ? g - 7 : g と同じ・26..28 は自分の位置、通常 FVG ZS_FVG は 15..18 だけ "
+          "(従来の g < 15 or g > 18 と同じ判定。26..28 は FVG でない)、ZA の tf → 根拠 ID は 0 / 1 / 2 / 26 / 27 / 28。範囲判定 (g >= 22・g < 15 or g > 18) は残っていない",
+          ixg[:26] == old_ix and ixg[26:] == [26, 27, 28] and fvg == [15 <= g <= 18 for g in range(29)] and tabs["ZS_ZAG"] == ["0", "1", "2", "26", "27", "28"]
+          and "g >= 22" not in code and "g < 15 or g > 18" not in code and "for g = 0 to 28" in code and "array.new_bool(29, false)" in code, str(tabs))
+
+
 def static():
     s = read(PINE)
     zcs, lab = read(ZCS), read(LAB)
@@ -1130,9 +1424,15 @@ def static():
             "initial_capital                 = 10000", "margin_long                     = 0", "margin_short                    = 0"]
     check("S strategy() の約定設定: pyramiding 0・確定足で 1 回・process_orders_on_close false (成行は次の足の始値)・手数料 0・スリッページ 0・1 単位・"
           "初期資金 10000・証拠金 0・dynamic_requests true", all(w in head for w in want), str([w for w in want if w not in head]))
+    z2 = z2_diffs(s, zcs)
     for name, a, b in ZCS_COPIES:
         x, y = blk(s, a, b), blk(zcs, a, b)
-        check("S 写し (ZCS と byte 一致): " + name, x == y and len(y) > 30, f"{len(x)} {len(y)}")
+        subs = z2.get(name, [])
+        ok_s = all(y.count(o) == 1 for o, _ in subs)
+        for o, n_ in subs:
+            y = y.replace(o, n_)
+        check("S 写し (ZCS と byte 一致" + (f"。ZCTS-2 の意図した差分 {len(subs)} 箇所だけ違う" if subs else "") + "): " + name,
+              ok_s and x == y and len(y) > 30, f"{len(x)} {len(y)}")
     for name, a, b, op in LAB_COPIES:
         y = blk(lab, a, b)
         y = ltb(y) if op == "ltb" else ind4(ltb(y)) if op == "ind4" else y
@@ -1190,11 +1490,11 @@ def static():
     flat_code = re.sub(r"=\n\s+request", "= request", code)
     tup = [len(m.split(",")) for m in re.findall(r"^\s+\[([\w, ]+)\] = request\.", flat_code, re.M)]
     single = len(re.findall(r"^\s+\w+ := request\.", code, re.M))
-    check("S request 25 件 (上限 40): ZCS の 20 件 (Zone 19 + フィルター 1) + TC 4 (下位足 3 + 上位足 1) + TD 1。どれも if <必要 / 選択> の中。"
-          "タプル要素 64 + 20 + 16 + 16 + 3 = 119、単独の戻り値 6 (ZB-1m・ZG 3・フィルター UDT・TC 上位足 UDT) = 125 (上限 127)",
-          n_req == 25 and flags == ["zaUse1", "zaUse2", "zaUse3", "zbUse1", "zcUse1", "zcUse2", "zcUse3", "zcUse4", "zdUse1", "zdUse2", "zdUse3", "zdUse4",
+    check("S request 28 件 (上限 40): ZA 6 (1H / 4H / D / 2H / 8H / 12H) + ZB-1m 1 + ZC 4 + ZD 4 + ZF 4 + ZG 3 + フィルター 1 + TC 4 + TD 1。どれも if <必要 / 選択> の中。"
+          "タプル要素 ZC 16 + ZD 12 + ZF 24 + TC 20 + 16 + 16 + TD 3 = 107、単独の戻り値 12 (ZA の UDT 6・ZB-1m・ZG 3・フィルター UDT・TC 上位足 UDT) = 119 (上限 127)",
+          n_req == 28 and flags == ["zaUse1", "zaUse2", "zaUse3", "zaUse4", "zaUse5", "zaUse6", "zbUse1", "zcUse1", "zcUse2", "zcUse3", "zcUse4", "zdUse1", "zdUse2", "zdUse3", "zdUse4",
                                     "zfUse1", "zfUse2", "zfUse3", "zfUse4", "zgUse1", "zgUse4", "zgUseD", "fbUse", "cTC", "cTC", "cTC", "cTC", "cTD"]
-          and sum(tup) == 119 and single == 6, f"{n_req} {flags} {tup} {single}")
+          and sum(tup) == 107 and single == 12, f"{n_req} {flags} {tup} {single}")
     lg = "\n".join(ap.strip_comment(x) for x in logic_text(s).split("\n"))
     check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 1 か所、strategy.exit は profit / loss (ティック) 1 か所、"
           "strategy.close / cancel なし",
@@ -1203,8 +1503,9 @@ def static():
     # inputs
     mi, zi, li = ap.inputs(s), ap.inputs(zcs), ap.inputs(lab)
     zn = re.findall(r'^zsN(\d\d) = input\.bool\((true|false), "([^"]+)"', code, re.M)
-    check("S Zone 条件の入力: 26 個 (zsN00..zsN25 = ZC_GN の名前・同じ順)、初期は全 OFF、組合せ AND / OR (初期 OR)",
-          [(int(a), n) for a, _, n in zn] == list(enumerate(GN)) and all(v == "false" for _, v, _ in zn) and mi["zsComb"] == "OR"
+    zc_gn = re.findall(r'"([^"]+)"', re.search(r"array<string> ZC_GN = array\.from\((.*?)\)\n", s, re.S).group(1))
+    check("S Zone 条件の入力: 29 個 (zsN00..zsN28 = ZC_GN の名前、根拠 ID の順。ZA-2H / 8H / 12H は ZA-D の次の行に並べる)、初期は全 OFF、組合せ AND / OR (初期 OR)",
+          sorted((int(a), n) for a, _, n in zn) == list(enumerate(GN)) and zc_gn == GN and all(v == "false" for _, v, _ in zn) and mi["zsComb"] == "OR"
           and 'options = ["AND", "OR"]' in blk(s, "zsComb = input.string(", "group = G_ZS"))
     shared_z = [k for k in mi if k in zi]
     shared_l = [k for k in mi if k in li]
@@ -1238,6 +1539,11 @@ def main():
     for name, ok, det in fixed_suite():
         check(name, ok, det)
     settings_cases()
+    za2_static()
+    for name, ok, det in za2_cases():
+        check("ZA-" + name, ok, det)
+    za2_off_same_as_old()
+    za2_htf_unconfirmed()
     random_vs_oracle(seeds)
     causality()
     mutations()
