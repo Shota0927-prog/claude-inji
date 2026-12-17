@@ -243,11 +243,17 @@ class Runner:
         e, br = self.env, self.broker
         bi = self.bi + 1
         tnow = t_now if t_now is not None else b["t"] + 1000
-        if br.mkt:
-            br.bar = bi
+        # ZCTS-3f: TP / SL of an open trade along the realtime updates (the first update = the open with gaps), then pending market orders
+        first = getattr(self, "rt_bar", None) != bi
+        br.bar = bi
+        if first:
             br._open(tk(price))
-            if br.trade is not None and br.trade["bar"] == bi:
-                br.trade["t"] = tnow
+        else:
+            br._seg(self.rt_px, tk(price))
+            br._mkt(tk(price))
+        self.rt_px = tk(price)
+        if br.trade is not None and br.trade["bar"] == bi and "t" not in br.trade:
+            br.trade["t"] = tnow
         snap = _cp.deepcopy({k: e[k] for k in e["_VARS"]})
         self.rt_bar = bi
         e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=bi, barstate__isconfirmed=False, barstate__isrealtime=True, barstate__ishistory=False,
@@ -1963,9 +1969,9 @@ def zcts3e_cases(src=None):
     for i, x in enumerate(b1):
         x["fb"] = -1 if i < 12 else 1
     r4 = run_ticks(["ZC-D"], b1, ov=dict(TC1, fbUse=True), src=src)
-    ck("E4 始値の発注の上位足フィルターは足の開始時点 (前の足の確定時) の帯: 00:12 の確定で青になる帯では 00:12 の最初の実行で発注しない → 確定時の処理 (青) で発注予定 → "
-       "00:13 の最初の実行で発注",
-       len(r4.mkts()) == 1 and r4.mkts()[0][1] == 13 and "始値" not in r4.mkts()[0][4], f"{r4.mkts()}")
+    ck("E4 始値の発注の上位足フィルターは足の開始時点 (前の足の確定時) の帯: 00:12 の確定で青になる帯では 00:12 の最初の実行で発注しない。"
+       "ZCTS-3f: 最初の実行で見送った始値の合図は、確定時の処理でも同じ理由 (フィルター) で見送る (再試行しない・後から入らない)",
+       not r4.mkts() and r4.u(1).nSk[3] == 1 and r4.u(1).nSat == 1, f"{r4.mkts()} {r4.counts()}")
     # E5 R0: without the var rollback (the processing piles up within a bar) the script stops at the next bar
     try:
         run_ticks(["ZC-D"], b1[:20], ov=TC1, rollback=False, src=src)
@@ -2051,6 +2057,158 @@ def zcts3e_random():
     check("E-K 履歴 tick モード (始値の合図あり): 始値の発注は始値の合図のある足の最初の実行で出て同じ足の中で約定、ほかの発注 (発注予定) は決めた足の次の足の最初の実行で出て "
           "その足の中で約定。発注 >= 約定 (反転・同時保有なし = broker が検出)",
           not bad3 and ne > 3, f"{bad3} 始値の発注 {ne}")
+
+
+def fix_env():
+    """ZCTS-3f: the strategy's f_tcFix (TcFx / the first-update lines) + the library's f_evt / tcOpenMask, translated"""
+    s, lib = read(PINE), read(LIBF)
+    txt = blk(lib, "f_evt(float o, bool okP, int stP", "    [ms, mb, stS, sdS, sbS]\n") + "\n" + \
+        blk(lib, "export tcOpenMask(", "    [ms, mb, stS]\n").replace("export ", "") + "\n" + \
+        blk(s, "f_tcFix(ltb.TcLtf q, TcFx f, float v0) =>", "    true\n")
+    env = ap.make_env(ap.Broker(), [])
+    env.update(array__set=lambda a, i, v: a.__setitem__(i, v), tcSw=False, _VARS=set(), _VARIPS=set(), __first__=True)
+    exec(compile(ap.Translator().translate(ap.logical_lines(txt)), "<fix>", "exec"), env)
+    import types
+    env["ltb"] = types.SimpleNamespace(tcOpenMask=env["tcOpenMask"])
+    return env
+
+
+def zcts3f_cases():
+    """ZCTS-3f: (1) the open-mode start judgement with LINE1 / LINE2 at the first update of the new bar (SAT Band f_satBand evaluated with the
+    new bar's high = low = close = open and volume = the first update's volume: tests/sss_sim.py sat_series); (2) realtime / history tick: only
+    the first execution judges, a skip is not retried"""
+    import types
+    import sss_sim as ss
+    res = []
+
+    def ck(name, ok, det=""):
+        res.append((name, bool(ok), det))
+
+    env = fix_env()
+    rng = random.Random(31)
+    n_case = n_diff = n_ms = n_mb = n_st = 0
+    bad = []
+    for trial in range(1500):
+        if trial % 10 == 0:
+            # a trend, then the previous bar P with a long wick against it closing back (the LINE1 / LINE2 direction can turn at the new bar)
+            dirn = rng.choice([1, -1])
+            bars = []
+            p = 2000.0
+            for i in range(70):
+                o = p
+                if i < 69:
+                    c = o - 0.4 * dirn + rng.gauss(0, 0.4)
+                    h, lo = max(o, c) + rng.uniform(0, 0.4), min(o, c) - rng.uniform(0, 0.4)
+                elif dirn == 1:
+                    h, lo, c = o + rng.uniform(5, 12), o - rng.uniform(0, 0.5), o - rng.uniform(0, 0.4)
+                else:
+                    lo, h, c = o - rng.uniform(5, 12), o + rng.uniform(0, 0.5), o + rng.uniform(0, 0.4)
+                bars.append(dict(o=o, h=h, l=lo, c=c, v=rng.uniform(50, 500)))
+                p = c
+        o_new = bars[-1]["c"] + rng.uniform(-6, 6)
+        v0 = rng.uniform(0.5, 30.0)
+        first = bars + [dict(o=o_new, h=o_new, l=o_new, c=o_new, v=v0)]          # the new bar at its first update
+        ref = ss.sat_series(first)[-1]
+        pv = ss.sat_series(bars)[-1]["prep"]                                         # the previous bar's f_satsPrep (P)
+        sv = sum((b["h"] + b["l"] + b["c"]) / 3 * b["v"] for b in bars[-4:])
+        vv = sum(b["v"] for b in bars[-4:])
+        q = types.SimpleNamespace(t=[1000], o=[o_new], sp=[float(pv["st"]) if pv["okP"] else None], dp=[float(pv["sd"])], l1=[pv["l1s"]], l2=[pv["l2s"]],
+                                  ms=[None], mb=[None], ss=[None], h20=[pv["hh20"]], w20=[pv["ll20"]], h9=[pv["hh9"]], w9=[pv["ll9"]])
+        f = types.SimpleNamespace(t=1000, a1=pv["a1n"], a2=pv["a2n"], sv=sv, vv=vv, d1p=pv["d1"], d2p=pv["d2"], d1n=pv["d1s"], d2n=pv["d2s"])
+        env["time"] = 1000
+        env["f_tcFix"](q, f, v0)
+        old = ss.f_evt(o_new, pv)
+        pn = dict(pv, l1s=ref["l1"], l2s=ref["l2"])
+        want = ss.f_evt(o_new, pn)
+        n_case += 1
+        ok = abs(q.l1[0] - ref["l1"]) < 1e-9 and abs(q.l2[0] - ref["l2"]) < 1e-9 and (q.ms[0], q.mb[0]) == want[:2] and q.ss[0] == ref["st"] == want[2]
+        if not ok:
+            bad.append((trial, q.l1[0], ref["l1"], q.ms[0], q.mb[0], q.ss[0], want[:3], ref["st"]))
+        if old[:3] != want[:3]:
+            n_diff += 1
+        n_ms += 1 if want[0] else 0
+        n_mb += 1 if want[1] else 0
+        # the completed bar's high / low / close / volume are not inputs: the full bar gives other SAT Band values (state) in some cases
+        full = bars + [dict(o=o_new, h=o_new + 3.0, l=o_new - 3.0, c=o_new + rng.uniform(-3, 3), v=400.0)]
+        n_st += 1 if ss.sat_series(full)[-1]["st"] != ref["st"] or abs(ss.sat_series(full)[-1]["l1"] - ref["l1"]) > 1e-6 else 0
+    ck("F1 「新しい足の始値で判定」の開始判定は、その足の最初の更新時点の LINE1 / LINE2 (SAT Band f_satBand を 高値 = 安値 = 終値 = 始値・出来高 = 最初の更新の出来高 "
+       "で計算した値) と始値の比較: 線の値・開始帯 (赤 / 青 / フラット)・パターン A の SELL / BUY mask が SAT Band の最初の更新時点の値と一致 (乱数 400 系列)。"
+       "前の足の基準値 (前の足の共通 Basis + anchor) とは判定が違う系列を含む。LONG / SHORT の mask が出る系列を含む",
+       not bad and n_diff >= 3 and n_ms >= 3 and n_mb >= 3, f"{bad[:3]} diff={n_diff} ms={n_ms} mb={n_mb} n={n_case}")
+    ck("F2 判定の入力は前の足までの確定データ・始値・最初の更新の出来高だけ (f_tcFix の引数)。完成後の高値・安値・終値・出来高で計算した SAT Band とは値が違う "
+       "(= 完成した足の値を使っていない) 系列が多数ある。早い経路と確定時の処理は同じ値 (最初の実行の出来高 varip tcV0) で判定する",
+       n_st > 100 and "varip float tcV0  = na" in read(PINE) and read(PINE).count("f_tcFix(tcO") == 4 and read(PINE).count("f_tcFix(tcQ") == 4
+       and "float tcVo = barstate.isrealtime or zTick ? tcV0 : 0.0" in read(PINE) and "float tcVc = barstate.isrealtime or zTick ? tcV0 : 0.0" in read(PINE),
+       f"{n_st}")
+
+    def tm(i):
+        return zr.T0 + i * M1
+
+    def mark(bars, idx, d=1, opn=True):
+        x = bars[idx]
+        x["sig"] = set(x.get("sig") or ()) | {("TC", d)}
+        if opn:
+            x["tcO"] = {d: x["t"]}
+        return bars
+
+    TOUCH1 = (4308, 4308.5, 4301.5, 4305)
+    OUT = (4303, 4304, 4302.5, 4303.5)
+    rows = [UP] * 10
+    # F3 skip at the first execution (holding), the position ends inside the bar (TP), the same open-time signal does not enter later
+    #   (neither a later update nor the confirmation). Wait 1: contact 00:11 -> open TC 00:12 -> order -> position; departure, contact 00:18 (wait 2);
+    #   00:19 opens with the open TC while holding -> skipped; TP inside 00:19 -> flat
+    m1 = {(2, 1): TOUCH1, (2, 2): (4306.0, 4306.5, 4305.5, 4306.0), (2, 3): OUT, (2, 4): OUT, (3, 0): OUT, (3, 1): OUT, (3, 2): OUT,
+          (3, 3): (4303, 4303.5, 4301.8, 4302.8), (3, 4): (4303, 4311, 4302.5, 4310)}
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows=m1)
+    mark(b1, 12)
+    mark(b1, 19)
+    ov = dict(TC1, zsX=5, zcDepMin=5)
+    rh = run_ticks(["ZC-D"], b1, ov=ov)
+    rr = Runner(["ZC-D"], "OR", ("TC",), "OR", ov)
+    for i, b in enumerate(b1):
+        if i in (12, 19):
+            rr.tick(b, b["o"], {1: b["t"]}, b["t"] + 1000)
+            if i == 12:
+                rr.tick(b, b["l"], {1: b["t"]}, b["t"] + 2000)
+            else:
+                rr.tick(b, 4311.0, {1: b["t"]}, b["t"] + 20_000)          # TP 4310.5 (from 4305.5) is reached -> flat
+                rr.tick(b, 4310.0, {1: b["t"]}, b["t"] + 40_000)
+        rr.step(b)
+    uh, ur = rh.u(1), rr.u(1)
+    ck("F3 最初の実行で保有中のため見送った始値の合図 (00:19) は、足の途中で TP により保有がなくなっても、後の更新でも確定時の処理でも入らない "
+       "(見送り「保有中」1 回、発注は 00:12 の 1 回だけ)。履歴 tick モード・リアルタイムの両方",
+       len(rh.mkts()) == 1 and rh.mkts()[0][1] == 12 and uh.nWait == 2 and uh.nSk[1] == 1 and uh.nSat == 2 and rh.trades()[0][5] == 19
+       and len(rr.mkts()) == 1 and rr.mkts()[0][1] == 12 and ur.nWait == 2 and ur.nSk[1] == 1 and rr.trades()[0][5] == 19,
+       f"{rh.mkts()} {rh.trades()} {rh.counts()} | {rr.mkts()} {rr.trades()} {rr.counts()}")
+    # F4 realtime: the first update does not complete the TC; a later update would -> not retried (no order in the bar)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): (4306.0, 4307, 4305.5, 4306.5)})
+    r4 = Runner(["ZC-D"], "OR", ("TC",), "OR", TC1)
+    for i, b in enumerate(b1):
+        if i == 12:
+            r4.tick(b, 4306.0, None, b["t"] + 1000)
+            r4.tick(b, 4306.2, {1: b["t"]}, b["t"] + 5000)
+        r4.step(b)
+    ck("F4 リアルタイムも最初の更新だけで判定: 最初の更新で不成立なら、後の更新で始値の合図が出ても発注しない (足の途中で再試行しない)",
+       not r4.mkts() and r4.u(1).nWait == 1, f"{r4.mkts()}")
+    # F5 the realtime order path at the first update: 1-minute / 5-minute, LONG / SHORT (filled at the next update's price)
+    TOUCHS = (4312, 4318.5, 4311, 4314)
+    got, want = {}, {}
+    for nm, zones, feeds, m1r, idx, d, ovx in (("1分 LONG", ["ZC-D"], zr.zc(2, 1, 4300.0), {(2, 1): TOUCH1}, 12, 1, TC1),
+                                               ("1分 SHORT", ["ZC-4H"], zr.zc(1, 1, 4320.0), {(2, 1): TOUCHS}, 12, -1, TC1),
+                                               ("5分 LONG", ["ZC-D"], zr.zc(2, 1, 4300.0), {(2, j): TOUCH1 if j == 1 else UP for j in range(5)}, 15, 1, TC5),
+                                               ("5分 SHORT", ["ZC-4H"], zr.zc(1, 1, 4320.0), {(2, j): TOUCHS if j == 1 else UP for j in range(5)}, 15, -1, TC5)):
+        b5, b1 = m1_rows_bars(rows, feeds, m1rows=m1r)
+        rx = Runner(zones, "OR", ("TC",), "OR", ovx)
+        for i, b in enumerate(b1):
+            if i == idx:
+                rx.tick(b, b["o"], {d: b["t"]}, b["t"] + 1000)
+                rx.tick(b, b["o"] + 0.4 * d, {d: b["t"]}, b["t"] + 3000)
+            rx.step(b)
+        got[nm] = ([m[1] for m in rx.mkts()], [(t[1], t[2], t[3]) for t in rx.trades()][:1], rx.u(d).nOrd)
+        want[nm] = ([idx], [(d, tk(b1[idx]["o"] + 0.4 * d), idx)], 1)
+    ck("F5 リアルタイムの最初の更新での発注: 1分単独 (00:12) / 5分単独 (5分足 3 の最初の 1分足 00:15)、LONG / SHORT → 次の更新の価格で約定、発注 1 回",
+       got == want, f"{got}")
+    return res
 
 
 def zcts3_causality():
@@ -2940,7 +3098,9 @@ def static():
     check("S ZCTS-3 TC (チャート足ごと): ltb.tcStepC に TcState / TcCfg (Lab と同じ)・15秒 / 30秒 / 1分 / 5分の TcLtf・チャート足の長さ・上位足 8 値 (Lab と同じ並び) を渡し、"
           "方向ごとに 2 パターンの遅い成立時刻を tcNow (0 LONG = BUY / 1 SHORT = SELL) に入れるだけ (発注しない)。ZCTS-3b: 確定時刻ちょうどの合図 (tcPeekC) は "
           "期限の 5分足と細かい接触 (ztFine) の足で調べる",
-          "array<int> tcPk   = (d5 or ztFine) and not tcSw ? ltb.tcPeekC(tcS, tcCfg) : array.new_int(4, na)" in cb_code and cb_code[2] == "if cTC" and " ".join(cb_code[3:5]) ==
+          "array<int> tcPk   = (d5 or ztFine) and not tcSw ? ltb.tcPeekC(tcS, tcCfg) : array.new_int(4, na)" in cb_code and cb_code[2] == "if cTC"
+          and cb_code[3:8] == ["float tcVc = barstate.isrealtime or zTick ? tcV0 : 0.0", "f_tcFix(tcQ15, tcFx15, tcVc)", "f_tcFix(tcQ30, tcFx30, tcVc)",
+                               "f_tcFix(tcQ60, tcFx60, tcVc)", "f_tcFix(tcQ300, tcFx300, tcVc)"] and " ".join(cb_code[8:10]) ==
           "array<int> tcSigT = tcSw ? ltb.tcStepX(tcS, tcXs, tcCfg, tcQ15, tcQ30, tcQ60, tcQ300, tcW15, tcW30, tcW60, tcW300, ZC_CMS, tcH1t, tcH1b, tcH1n, "
           "tcH2t, tcH2b, tcH2n, tcHc, tcHcn) : ltb.tcStepC(tcS, tcCfg, tcQ15, tcQ30, tcQ60, tcQ300, ZC_CMS, tcH1t, tcH1b, tcH1n, tcH2t, tcH2b, tcH2n, tcHc, tcHcn)"
           and "array.set(tcNow, d == 0 ? 1 : 0, tq)" in cb and "strategy." not in cb and "lt.tcStep(tcS, tcCfg" in blk(lab, "    array<int> tcSigT = lt.tcStep(", "tcHc, tcHcn)"),
@@ -3003,7 +3163,7 @@ def static():
           "早い経路は Zone・5分足・接触・武装・待機の開始 / 期限を扱わない",
           not re.search(r"\brequest\.|\bta\.", lg) and not re.search(r"\w\[", lg) and lg.count("strategy.entry(") == 4 and "limit" not in lg
           and main_if.count("strategy.entry(") == 2 and "\nif hlRun and barstate.isconfirmed\n" in main_if and main_if.count("if zDefer\n") == 3
-          and "((barstate.isrealtime and not barstate.isconfirmed) or (barstate.ishistory and zTick and zFirst))" in early.replace("\n     ", " ")
+          and "(na(ztEoT) or ztEoT != time) and zFirst and (barstate.isrealtime or (barstate.ishistory and zTick))" in early.replace("\n     ", " ")
           and early.count("strategy.entry(") == 2 and "if zFirst and (na(ztPoT) or ztPoT != time)" in early
           and _lt.index("// ==== ZCTS early (end) ====") < _lt.index("\nif hlRun and barstate.isconfirmed\n")
           and not any(w in early for w in ("f_lbAdd", "u.nWait +=", "u.w     := true", "f_ztEnd", "st.nBars +=", "f_ztContact", "u.arm  "))
@@ -3071,6 +3231,8 @@ def main():
     for name, ok, det in zcts3e_cases():
         check(name, ok, det)
     zcts3e_random()
+    for name, ok, det in zcts3f_cases():
+        check(name, ok, det)
     for path, mark, tf_s, side in IMAGE_CASES:
         found, _ = image_case(path, mark, tf_s, quiet=True)
         check(f"IMG 丸付き画像 {mark} ({tf_s}秒): {side} の TC が成立", any(dr == side for _, dr, _ in found), str(found))
