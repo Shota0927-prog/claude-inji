@@ -54,7 +54,6 @@ LB, LE = "// ==== ZCTS Logic (begin) ", "// ==== ZCTS Logic (end) "
 SB, SE = "// ==== ZCS Select (begin) ", "// ==== ZCS Select (end) "
 TB, TE_ = "    // ==== ZCTS timing (begin) ====", "    // ==== ZCTS timing (end) ===="
 CB, CE = "    // ==== ZCTS tc (begin) ====", "    // ==== ZCTS tc (end) ===="
-VB, VE = "            // ==== ZCTS vto (begin) ====", "            // ==== ZCTS vto (end) ===="     # ZCTS-3d: the open-time TC on confirmed bars for the virtual ledger (tcPeekOpen; given as input tcOpV)
 OB, OE = "    // ==== ZCTS tco (begin) ====", "    // ==== ZCTS tco (end) ===="     # ZCTS-3c: the realtime open-time TC (library tcPeekOpen; given as input tcOpen)       # ZCTS-3: the per-chart-bar TC (library tcStepC; given as input tcNow)
 M1, M5 = 60_000, 300_000
 T0 = zr.T0
@@ -82,7 +81,7 @@ def between(t, a, b):
 
 def logic_text(src, with_timing=False):
     lg = between(src, LB, LE)
-    for a_, b_ in ((CB, CE), (OB, OE), (VB, VE)):
+    for a_, b_ in ((CB, CE), (OB, OE)):
         if a_ in lg:
             i = lg.index(a_)
             j = lg.index(b_, i) + len(b_)
@@ -111,8 +110,23 @@ class MBroker(zs.TVBroker):
         self.mkt.append(dict(id=id, d=direction, comment=comment, bar=self.bar))
         self.log.append(("mkt", self.bar, id, direction, comment))
 
+    def tick(self, bi, px, prev, t):
+        """ZCTS-3e: one tick of the history tick mode: the first tick of a bar = the open (gap exits, market orders fill); later ticks = TP / SL
+        along the segment from the previous tick, then pending market orders fill at this tick's price"""
+        self.bar = bi
+        if prev is None:
+            self._open(px)
+        else:
+            self._seg(prev, px)
+            self._mkt(px)
+        if self.trade is not None and self.trade["bar"] == bi and "t" not in self.trade:
+            self.trade["t"] = t
+
     def _open(self, o):
         super()._open(o)           # TP / SL of an open trade at a gap open (no limit orders exist)
+        self._mkt(o)
+
+    def _mkt(self, o):
         for m in self.mkt:
             if self.trade is not None:
                 raise ap.PineRuntimeError("market entry while in a position (no reversal is expected)")
@@ -202,7 +216,7 @@ class Runner:
                    labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="", ztFine=fine_of(inp),
                    ztTcOnly=bool(inp["cTC"] and not inp["cTA"] and not inp["cTE"] and not inp["cTD"]),
                    strategy__opentrades__entry_time=lambda i: br.trade.get("t", self.t_of[br.trade["bar"]]),
-                   barstate__isrealtime=False, timenow=None, tcOpen=[None, None], tcOpV=[None, None], vLtO=None, vLtH=None, vLtL=None,
+                   barstate__isrealtime=False, barstate__ishistory=True, timenow=None, tcOpen=[None, None],
                    str__format_time=lambda t, f, tz: __import__("datetime").datetime.fromtimestamp(t / 1000, tz=__import__("datetime").timezone.utc)
                    .strftime(f.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d").replace("HH", "%H").replace("mm", "%M").replace("ss", "%S")))
         scratch = dict(env)
@@ -219,7 +233,7 @@ class Runner:
         self.prev = []
         self.t_of = []
         self.d5_idx = []
-        self.vlog = []          # ZCTS-3d: the virtual ledger's entries / exits (in order)
+        self.n_exec = 0
 
     def tick(self, b, price, tc_open=None, t_now=None):
         """ZCTS-3c: a realtime update of the not yet confirmed chart bar b (calc_on_every_tick): a pending market order fills at this update's
@@ -235,7 +249,8 @@ class Runner:
             if br.trade is not None and br.trade["bar"] == bi:
                 br.trade["t"] = tnow
         snap = _cp.deepcopy({k: e[k] for k in e["_VARS"]})
-        e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=bi, barstate__isconfirmed=False, barstate__isrealtime=True,
+        self.rt_bar = bi
+        e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=bi, barstate__isconfirmed=False, barstate__isrealtime=True, barstate__ishistory=False,
                  open=b["o"], high=price, low=price, close=price, d5=False, timenow=tnow,
                  tcOpen=[(tc_open or {}).get(1), (tc_open or {}).get(-1)],
                  strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
@@ -243,15 +258,24 @@ class Runner:
         exec(self.code, e)
         for k, v in snap.items():
             e[k] = v
-        e.update(barstate__isrealtime=False, tcOpen=[None, None])
+        e.update(barstate__isrealtime=False, barstate__ishistory=True, tcOpen=[None, None])
         return self
 
-    def step(self, b):
+    def step(self, b, ticks=None, ghost=None, rollback=True):
+        """ticks (ZCTS-3e, the history tick mode = calc_on_every_history_tick): None = one execution at the close (the setting OFF); True = the
+        broker path open -> nearer extreme -> other extreme -> close; or a list of prices starting with the open. The logic runs at each tick with
+        the partial high / low / close (barstate.isconfirmed = true); var is rolled back to the bar start after each tick but the last (varip and
+        orders kept); a market order fills at the next tick's price, TP / SL along the path between ticks. ghost = {tick index: [side]} = a TC
+        that appears on that not-final tick only. rollback = False: no rollback (the R0 stop)."""
         self.bi += 1
         e, br = self.env, self.broker
         o, h, l, c = b["o"], b["h"], b["l"], b["c"]
         self.t_of.append(b["t"])
-        if not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c)):
+        self.cur = b
+        okb = not (o is None or h is None or l is None or c is None or h < max(o, c) or l > min(o, c))
+        if not okb:
+            ticks = None          # an invalid bar (na / inconsistent OHLC): one execution without fills (as the setting OFF)
+        if ticks is None and okb:
             br.run_bar(self.bi, tk(o), tk(h), tk(l), tk(c))
         d5 = b.get("d5", True)
         b5 = b.get("b5", b) if d5 else {}
@@ -264,12 +288,8 @@ class Runner:
         tct = b.get("tcT") or {}
         e["tcNow"] = [tct.get(1, b["t"]) if ("TC", 1) in sigc else None, tct.get(-1, b["t"]) if ("TC", -1) in sigc else None]
         e["tcEdge"] = [tc_chart if ("TCE", 1) in sigc else None, tc_chart if ("TCE", -1) in sigc else None]     # mid STB at the chart close
-        tco = b.get("tcO") or {}       # ZCTS-3d: the open-time TC of this bar (ltb.tcPeekOpen on the confirmed bar; {side: time})
-        e["tcOpV"] = [tco.get(1), tco.get(-1)]
-        lt = b.get("lt")               # ZCTS-3d: lower bars (o, h, l) inside this chart bar (request.security_lower_tf)
-        e["vLtO"], e["vLtH"], e["vLtL"] = (None, None, None) if lt is None else ([x[0] for x in lt], [x[1] for x in lt], [x[2] for x in lt])
-        v0 = e.get("vt")
-        k0 = None if v0 is None else (v0.rT, v0.rXT, sum(v0.n), sum(v0.unk) + sum(v0.win) + sum(v0.loss))
+        tco = b.get("tcO") or {}       # ZCTS-3e: the open-time TC of this bar (ltb.tcPeekOpen; read only by the early path)
+        e["tcOpen"] = [tco.get(1), tco.get(-1)]
         p1 = self.prev[-1] if self.prev else None
         p2 = self.prev[-2] if len(self.prev) > 1 else None
         if d5:
@@ -294,15 +314,38 @@ class Runner:
         for f in zs.ZE_SRC:
             e[f] = b.get(f)
         br.bar = self.bi
-        exec(self.code, e)
+        rt_ = getattr(self, "rt_bar", None) == self.bi          # the confirmation of a bar that had realtime updates (tick()) is a realtime execution
+        e["barstate__ishistory"] = not rt_
+        e["barstate__isrealtime"] = rt_
+        if ticks is None:
+            exec(self.code, e)
+        else:
+            import copy as _cp
+            if e["__first__"]:
+                raise ValueError("the tick mode starts from the second bar")
+            bb = self.cur
+            path = ticks if isinstance(ticks, list) else ([o, h, l, c] if abs(h - o) < abs(l - o) else [o, l, h, c])
+            snap = _cp.deepcopy({k: e[k] for k in e["_VARS"]})
+            tc_final = (e["tcNow"], e["tcEdge"])
+            n_t = len(path)
+            step_ms = (bb.get("tc", bb["t"] + M5) - bb["t"]) // n_t
+            prev = None
+            for i, px in enumerate(path):
+                tt = bb["t"] + i * step_ms
+                br.tick(self.bi, tk(px), None if prev is None else tk(prev), tt)
+                prev = px
+                last = i == n_t - 1
+                gh = (ghost or {}).get(i, ())
+                e.update(high=max(path[:i + 1]), low=min(path[:i + 1]), close=px,
+                         tcNow=tc_final[0] if last else [bb["t"] if 1 in gh else None, bb["t"] if -1 in gh else None],
+                         tcEdge=tc_final[1] if last else [None, None],
+                         strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
+                exec(self.code, e)
+                self.n_exec += 1
+                if not last and rollback:
+                    for k, v in _cp.deepcopy(snap).items():
+                        e[k] = v
         e["__first__"] = False
-        v = e.get("vt")
-        if v is not None:
-            n0, x0 = (0, 0) if k0 is None else (k0[2], k0[3])
-            if sum(v.n) > n0:
-                self.vlog.append(("in", self.bi, v.rD, v.rK, v.rPx, v.rT))
-            if sum(v.unk) + sum(v.win) + sum(v.loss) > x0:
-                self.vlog.append(("out", self.bi, v.rR, v.rXPx, v.rXT))
         if d5:
             self.prev.append(b5)
             self.d5_idx.append(self.bi)
@@ -1821,8 +1864,28 @@ def zcts3c_hist_same():
           not bad and ntr > 10, f"{bad} n={n} trades={ntr}")
 
 
-def zcts3d_cases(src=None):
-    """ZCTS-3d: the virtual ledger 「始値約定を仮定した検証結果」 (no strategy.* call; the standard trades are unchanged)"""
+def run_ticks(zones, bars, comb="OR", tims=("TC",), tim="OR", ov=None, src=None, ticks=True, ghost=None, rollback=True):
+    """ZCTS-3e: the history tick mode run (the first bar runs once: the tick mode starts from the second bar). ticks = True (the broker path),
+    "open2" (open, open, then the broker path: the second tick at the open price), or a function bar -> price list"""
+    r = Runner(list(zones), comb, tims, tim, ov, src=src)
+    for i, b in enumerate(bars):
+        tk_ = None
+        if i > 0:
+            o, h, l, c = b["o"], b["h"], b["l"], b["c"]
+            if o is None or h is None or l is None or c is None:
+                tk_ = None
+            elif ticks == "open2":
+                tk_ = [o, o] + ([h, l, c] if abs(h - o) < abs(l - o) else [l, h, c])
+            elif callable(ticks):
+                tk_ = ticks(b)
+            else:
+                tk_ = ticks
+        r.step(b, ticks=tk_, ghost=(ghost or {}).get(i), rollback=rollback)
+    return r
+
+
+def zcts3e_cases(src=None):
+    """ZCTS-3e: the standard tester with calc_on_every_history_tick (the history tick mode, simulated)"""
     res = []
 
     def ck(name, ok, det=""):
@@ -1831,160 +1894,101 @@ def zcts3d_cases(src=None):
     def tm(i):
         return zr.T0 + i * M1
 
-    def run(b, ov=TC1, zones=("ZC-D",), s_=None):
-        return Runner(list(zones), "OR", ("TC",), "OR", ov, src=s_ if s_ is not None else src).run(b)
+    def mark(bars, idx, d=1, opn=True, tct=None):
+        x = bars[idx]
+        x["sig"] = set(x.get("sig") or ()) | {("TC", d)}
+        if tct is not None:
+            x["tcT"] = {d: tct}
+        if opn:
+            x["tcO"] = {d: x["t"]}
+        return bars
 
-    def mark(b1, key, d=1, opn=True, tct=None, tc=True):
-        for x in b1:
-            if (x.get("k5"), x.get("j")) == key:
-                if tc:
-                    x["sig"] = set(x["sig"]) | {("TC", d)}
-                if tct is not None:
-                    x["tcT"] = {d: tct}
-                if opn:
-                    x["tcO"] = {d: x["t"]}
-        return b1
-
-    def ins(r):
-        return [x for x in r.vlog if x[0] == "in"]
-
-    def outs(r):
-        return [x for x in r.vlog if x[0] == "out"]
-
-    L = 1
     TOUCH1 = (4308, 4308.5, 4301.5, 4305)
+    TOUCHS = (4312, 4318.5, 4311, 4314)          # high 4318.5 >= 4318: touches the SHORT band bottom of ZC-4H 4318..4322
     rows = [UP] * 10
-    old = OLD_SRC("2e861e6")
-    # VO1 1分単独: wait from the contact 00:11; the 1-minute bar 00:12 opens at 4306.0 (the previous close 4305.0) and the open-time start check
-    #   completes the TC -> the virtual ledger enters at 00:12 / 4306.0 (not 00:13, not 4305.0); the standard tester still fills at 00:13 (2e861e6)
-    B12 = (4306.0, 4307, 4305.5, 4306.5)
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2))
-    r1 = run(b1)
-    r1o = run(b1, s_=old) if old else None
-    v = r1["vt"]
-    ck("VO1 1分単独: 始値で成立 (00:12 の 1分足の始値 4306.0 と確定済みデータで開始判定) → 仮想台帳は 00:12・4306.0 で入る (種別 始値成立)。次の足 00:13 の始値でも、"
-       "前の足の終値 4305.0 でもない。同じ待機から通常の予約はしない (仮想のエントリー 1 件)。標準テスターは 00:12 の確定で発注 → 00:13 の始値で約定 (2e861e6 と同じ)",
-       ins(r1) == [("in", 12, 1, 1, tk(4306.0), tm(12))] and b1[11]["c"] == 4305 and v.n == [0, 1] and v.nOc == 1 and v.nOe == 1 and v.pend == 0
-       and r1.trades()[0][3] == 13 and r1o is not None and r1.trades() == r1o.trades() and r1.counts() == r1o.counts() and r1.hist == r1o.hist,
-       f"{r1.vlog} {r1.trades()} {v.n}")
-    # VO1b the high / low / close of the bar do not change the open-time entry (time / price / kind)
-    got = []
-    for alt in ((4306.0, 4309, 4304, 4308), (4306.0, 4306.2, 4302.5, 4303), (4306.0, 4306.0, 4306.0, 4306.0)):
-        b5x, b1x = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): alt})
-        mark(b1x, (2, 2))
-        got.append(ins(run(b1x))[:1])
-    ck("VO1b 始値の判定に足の高値・安値・終値を使わない: 00:12 の 1分足の高値・安値・終値を変えても、仮想エントリーの有無・時刻・価格・種別は同じ",
-       all(g == ins(r1)[:1] for g in got), str(got))
-    # VO2 5分単独 (1-minute chart, 5-minute contacts): contact on the 5-minute bar 2; the 5-minute bar 3 opens (its first 1-minute bar 00:15) at
-    #   4309.0 and the open-time check completes the TC -> virtual entry at 00:15 / 4309.0; the standard tester fills at 00:16
+    # E1 1分単独 LONG / SHORT: the 1-minute bar 00:12 opens and the open-time check completes the TC -> the first execution (tick 1, 00:12:00) orders
+    #   -> filled at tick 2 (00:12:15, the path's next price), not at 00:13. Counted once (成立 1 / 発注 1 / 約定 1 / 保有中 0)
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): (4306.0, 4307, 4305.5, 4306.5)})
+    mark(b1, 12)
+    rL = run_ticks(["ZC-D"], b1, ov=TC1, src=src)
+    uL = rL.u(1)
+    b5, b1s = m1_rows_bars(rows, zr.zc(1, 1, 4320.0), m1rows={(2, 1): TOUCHS, (2, 2): (4314.0, 4315, 4313, 4314.5)})
+    mark(b1s, 12, d=-1)
+    rS = run_ticks(["ZC-4H"], b1s, ov=TC1, src=src)
+    uS = rS.u(-1)
+    ck("E1 履歴 tick モード 1分単独 LONG / SHORT: 新しい 1分足 00:12 の最初の実行 (始値の tick) で始値の TC が成立 → その実行で成行 → 次の tick (00:12:15) の価格で約定 "
+       "(LONG 4305.5 / SHORT 4313。00:13 まで待たない・始値へ遡らない)。重複発注なし、成立・発注・約定は 1 回、保有中の見送りに数えない",
+       rL.trades() == [("ZCTS-L", 1, tk(4305.5), 12, None, None, None)] and len(rL.mkts()) == 1 and rL.mkts()[0][1] == 12 and "始値" in rL.mkts()[0][4]
+       and uL.rOd == tm(12) and uL.rFl == tm(12) + 15_000 and (uL.nSat, uL.nOrd, uL.nFill, uL.nSk[1]) == (1, 1, 1, 0)
+       and rS.trades() == [("ZCTS-S", -1, tk(4313), 12, None, None, None)] and len(rS.mkts()) == 1 and (uS.nSat, uS.nOrd, uS.nFill) == (1, 1, 1),
+       f"{rL.trades()} {rL.mkts()} {rL.counts()} {uL.rOd} {uL.rFl} {rS.trades()} {rS.counts()}")
+    # E2 5分単独 (1-minute chart: the first 1-minute bar of the 5-minute bar 3 = 00:15; 5-minute chart: the bar 3) LONG / SHORT
     rows4c = [UP, TOUCH, UP, UP, UP, UP]
     b5, b1 = m1_rows_bars(rows4c, zr.zc(2, 1, 4300.0), m1rows={(3, 0): (4309.0, 4310, 4308.5, 4309.5)})
-    mark(b1, (3, 0))
-    r2 = run(b1, ov=TC5)
-    r2o = run(b1, ov=TC5, s_=old) if old else None
-    #   the same on the 5-minute chart: virtual entry at the open of the 5-minute bar 3 (4310); the standard tester fills at the bar 4
+    mark(b1, 15)
+    r2a = run_ticks(["ZC-D"], b1, ov=TC5, src=src)
     b5c = rows_bars(rows4c, zr.zc(2, 1, 4300.0))
-    b5c[3]["sig"] = {("TC", L)}
-    b5c[3]["tcO"] = {L: b5c[3]["t"]}
-    r2c = Runner(["ZC-D"], "OR", ("TC",), "OR", TC5, src=src).run(b5c)
-    ck("VO2 5分単独: 接触した 5分足 2 の次の 5分足 3 の始値 (1分チャート = その最初の 1分足 00:15 の始値 4309.0) で成立 → 仮想台帳は 00:15・4309.0 で入る "
-       "(5分の確定も次の 1分足も待たない)。5分チャートでも 5分足 3 の始値 4310 で入る。標準テスターは従来どおり (1分チャート 00:16 / 5分チャート 5分足 4 の始値。2e861e6 と同じ)",
-       ins(r2) == [("in", 15, 1, 1, tk(4309.0), tm(15))] and b1[14]["c"] != 4309.0 and r2.trades()[0][3] == 16 and r2o is not None and r2.trades() == r2o.trades()
-       and ins(r2c) == [("in", 3, 1, 1, tk(4310), b5c[3]["t"])] and b5c[2]["c"] != 4310 and r2c.trades()[0][3] == 4,
-       f"{r2.vlog} {r2.trades()} {r2c.vlog} {r2c.trades()}")
-    # VO3 not established at the open but inside the bar (00:12:30): not counted as an open-time entry; the virtual ledger enters as 通常 at the next
-    #   bar's open (00:13), like the standard tester
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2), opn=False, tct=tm(12) + 30_000)
-    r3 = run(b1)
-    v3 = r3["vt"]
-    ck("VO3 始値では不成立・足の途中 (00:12:30) で成立: 始値成立に数えない (候補 0・始値成立 0)。仮想台帳は通常として確定の次の足 00:13 の始値で入る (標準テスターと同じ足・価格)",
-       ins(r3) == [("in", 13, 1, 0, r3.trades()[0][2], tm(13))] and v3.n == [1, 0] and v3.nOc == 0 and r3.trades()[0][3] == 13, f"{r3.vlog} {r3.trades()}")
-    # VO4 virtual SL / TP (X = 5): entry 4306.0 at 00:12 -> TP 4311 / SL 4301
-    BOTH = (4306.0, 4311.5, 4300.5, 4305)
-    cases = {}
-    for nm, bar12, lt, b13 in (("SL 先 (15秒足 1 本目で SL)", BOTH, [(4306.0, 4308, 4300.8), (4301, 4311.5, 4300.5)], None),
-                               ("TP 先 (15秒足 1 本目で TP)", BOTH, [(4306.0, 4311.1, 4305), (4311, 4311.5, 4300.5)], None),
-                               ("同じ 15秒足で両方 = 不明", BOTH, [(4306.0, 4311.2, 4300.9)], None),
-                               ("下位足なし = 不明", BOTH, None, None),
-                               ("始値のギャップで TP (00:13 の始値 4312)", (4306.0, 4309, 4304, 4308.5), None, (4312, 4313, 4311.5, 4312.5)),
-                               ("始値のギャップで SL (00:13 の始値 4300.5)", (4306.0, 4309, 4304, 4304.5), None, (4300.5, 4302.5, 4300.2, 4302))):
-        m1 = {(2, 1): TOUCH1, (2, 2): bar12}
-        if b13:
-            m1[(2, 3)] = b13
-        b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows=m1)
-        mark(b1, (2, 2))
-        if lt:
-            b1[12]["lt"] = lt
-        rv = run(b1, ov=dict(TC1, zsX=5))
-        vv = rv["vt"]
-        cases[nm] = (outs(rv)[:1], list(vv.win), list(vv.loss), list(vv.unk), round(sum(vv.gp) - sum(vv.gl), 2))
-    want = {"SL 先 (15秒足 1 本目で SL)": ([("out", 12, -1, tk(4301), tm(12))], [0, 0], [0, 1], [0, 0], -5.0),
-            "TP 先 (15秒足 1 本目で TP)": ([("out", 12, 1, tk(4311), tm(12))], [0, 1], [0, 0], [0, 0], 5.0),
-            "同じ 15秒足で両方 = 不明": ([("out", 12, 0, None, tm(12))], [0, 0], [0, 0], [0, 1], 0.0),
-            "下位足なし = 不明": ([("out", 12, 0, None, tm(12))], [0, 0], [0, 0], [0, 1], 0.0),
-            "始値のギャップで TP (00:13 の始値 4312)": ([("out", 13, 1, tk(4312), tm(13))], [0, 1], [0, 0], [0, 0], 6.0),
-            "始値のギャップで SL (00:13 の始値 4300.5)": ([("out", 13, -1, tk(4300.5), tm(13))], [0, 0], [0, 1], [0, 0], -5.5)}
-    ck("VO4 仮想の SL / TP (エントリー価格 4306.0 ± 5): 同じ足で両方 → 下位足 (15秒) の順で SL 先 / TP 先、同じ下位足で両方・下位足なし → 不明 (勝敗・損益に入れない)、"
-       "次の足の始値のギャップは始値で決済",
-       cases == want, str({k: v_ for k, v_ in cases.items() if want.get(k) != v_}))
-    # VO5 one position in the virtual ledger only (the standard position is not used): wait 1 (00:11) -> open-time entry 00:12 4306.0 -> virtual SL
-    #   in the bar (low 4300.5); the standard tester fills at 00:13 (4303) and keeps the position; after a departure (5 minutes outside) a new contact
-    #   00:18 starts wait 2; 00:19's open completes the TC -> the virtual ledger (flat) enters at 4303.0 while the standard tester skips (保有中).
-    #   With X = 15 the virtual position of wait 1 is still open -> wait 2's open-time entry is skipped (仮想台帳の保有中)
-    OUT = (4303, 4304, 4302.5, 4303.5)
-    m1 = {(2, 1): TOUCH1, (2, 2): (4306.0, 4306.5, 4300.5, 4302.5), (2, 3): OUT, (2, 4): OUT, (3, 0): OUT, (3, 1): OUT, (3, 2): OUT,
-          (3, 3): (4303, 4303.5, 4301.8, 4302.8), (3, 4): OUT}
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows=m1)
-    mark(b1, (2, 2))
-    mark(b1, (3, 4))
-    r5 = run(b1, ov=dict(TC1, zsX=5, zcDepMin=5))
-    r5b = run(b1, ov=dict(TC1, zsX=15, zcDepMin=5))
-    u5 = r5.u(1)
-    ck("VO5 1 ポジ制限は仮想台帳の中だけ: 標準テスターが保有中 (00:13 約定) で見送った待機 2 の始値成立 (00:19) に、仮想台帳 (00:12 の取引は足の中で SL 済み) は 4303.0 で入る。"
-       "待機・Zone・接触は標準と同じもの (待機 2 回)。X = 15 では仮想台帳が待機 1 の保有中 → 待機 2 の始値成立は見送り (保有中) で入らない",
-       [x[:5] if x[0] == "in" else x[:4] for x in r5.vlog[:3]] == [("in", 12, 1, 1, tk(4306.0)), ("out", 12, -1, tk(4301)), ("in", 19, 1, 1, tk(4303.0))]
-       and u5.nWait == 2 and u5.nSk[1] == 1 and len(r5.trades()) == 1 and r5.trades()[0][3] == 13
-       and len(ins(r5b)) == 1 and r5b["vt"].nOc == 2 and r5b["vt"].nOs[1] == 1 and r5b.u(1).nWait == 2,
-       f"{r5.vlog} {r5.trades()} {r5.counts()} {r5b.vlog} {r5b['vt'].nOs}")
-    # VO6 the same wait is used once by each ledger: the open-time entry at 00:12 and the standard condition later (00:14, inside the bar) -> the
-    #   virtual ledger does not enter again (通常 0)
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2), tc=False)
-    mark(b1, (2, 4), opn=False, tct=tm(14) + 15_000)
-    r6 = run(b1)
-    ck("VO6 同じ待機から仮想台帳でも 1 回: 00:12 の始値で成立して仮想エントリー → 標準はその待機を 00:14 の途中の合図で成立 (00:15 で約定) → 仮想台帳は通常で入り直さない",
-       [x[:4] for x in ins(r6)] == [("in", 12, 1, 1)] and r6["vt"].n == [0, 1] and r6.trades()[0][3] == 15, f"{r6.vlog} {r6.trades()}")
-    # VO7 skip conditions: the contact bar's open (before the contact) is not used; the higher-TF filter uses the band at the bar start (the previous
-    #   bar's close) — a band that turns blue only at the close of 00:12 does not allow the open-time entry at 00:12 (the standard tester at the
-    #   close of 00:12 does); warm-up
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 1))
-    r7a = run(b1)
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2))
+    mark(b5c, 3)
+    r2b = run_ticks(["ZC-D"], b5c, ov=TC5, src=src)
+    b5s = rows_bars([UP, (4312, 4318.5, 4310, 4314), UP, UP, UP, UP], zr.zc(1, 1, 4320.0))
+    mark(b5s, 3, d=-1)
+    r2c = run_ticks(["ZC-4H"], b5s, ov=TC5, src=src)
+    p3 = [b5c[3]["o"], b5c[3]["h"] if abs(b5c[3]["h"] - b5c[3]["o"]) < abs(b5c[3]["l"] - b5c[3]["o"]) else b5c[3]["l"]]
+    q3 = [b5s[3]["o"], b5s[3]["h"] if abs(b5s[3]["h"] - b5s[3]["o"]) < abs(b5s[3]["l"] - b5s[3]["o"]) else b5s[3]["l"]]
+    ck("E2 履歴 tick モード 5分単独: 1分チャートは 5分足 3 の最初の 1分足 00:15 の最初の実行で発注 → 次の tick 4308.5 で約定 (00:16 まで待たない)。"
+       "5分チャートは 5分足 3 の最初の実行で発注 → 同じ 5分足の次の tick で約定 (LONG / SHORT)",
+       r2a.trades() == [("ZCTS-L", 1, tk(4308.5), 15, None, None, None)] and len(r2a.mkts()) == 1
+       and [t[:4] for t in r2b.trades()] == [("ZCTS-L", 1, tk(p3[1]), 3)] and r2b.mkts()[0][1] == 3
+       and [t[:4] for t in r2c.trades()] == [("ZCTS-S", -1, tk(q3[1]), 3)] and r2c.mkts()[0][1] == 3,
+       f"{r2a.trades()} {r2b.trades()} {r2c.trades()} {p3} {q3}")
+    # E3 not at the open but inside the bar (00:12:30): not an open-time order. The confirmation-time processing decides at the last tick of 00:12
+    #   (an 発注予定), orders at the first execution of 00:13, filled at its next tick. A TC that appears only on a middle tick of 00:12 (gone at the
+    #   last tick) orders nothing
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): (4306.0, 4307, 4305.5, 4306.5)})
+    mark(b1, 12, opn=False, tct=tm(12) + 30_000)
+    r3 = run_ticks(["ZC-D"], b1, ov=TC1, src=src)
+    b13 = b1[13]
+    p13 = b13["h"] if abs(b13["h"] - b13["o"]) < abs(b13["l"] - b13["o"]) else b13["l"]
+    b5, b1g = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): (4306.0, 4307, 4305.5, 4306.5)})
+    r3g = run_ticks(["ZC-D"], b1g, ov=TC1, ghost={12: {1: [1], 2: [1]}}, src=src)
+    ck("E3 始値では不成立・足の途中 (00:12:30) で成立: 始値の発注にしない。00:12 の最後の実行の判断 (発注予定) → 00:13 の最初の実行で発注 → 次の tick で約定 "
+       "(従来の 00:13 の始値の代わりに 00:13 の 2 番目の tick)。途中の tick だけに出て最後の tick で消えた TC では発注しない",
+       len(r3.mkts()) == 1 and r3.mkts()[0][1] == 13 and "始値" not in r3.mkts()[0][4] and r3.trades()[0][:4] == ("ZCTS-L", 1, tk(p13), 13)
+       and r3.u(1).nOrd == 1 and r3.u(1).rOd == tm(13) and not r3g.mkts() and r3g.u(1).nSat == 0 and r3g.u(1).nWait == 1 and r3g.u(1).nExp == 1,
+       f"{r3.mkts()} {r3.trades()} {r3g.mkts()} {r3g.counts()}")
+    # E4 the higher-TF filter of the open-time order is the band at the bar start: a band turning blue only at the close of 00:12 does not allow
+    #   the order at 00:12's first execution; the confirmation of 00:12 (blue) orders at 00:13's first execution
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): (4306.0, 4307, 4305.5, 4306.5)})
+    mark(b1, 12)
     for i, x in enumerate(b1):
         x["fb"] = -1 if i < 12 else 1
-    r7b = run(b1, ov=dict(TC1, fbUse=True))
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2))
-    r7c = run(b1, ov=dict(TC1, zcWarm=50))
-    ck("VO7 見送り条件: 接触した足 (00:11) の始値の合図は使わない (候補 0) / 上位足フィルターは足の開始時点 (前の足の確定時) の帯 → 00:12 の確定で青になった帯で "
-       "始値成立は入らない (見送り フィルター)。待機は標準と共有なので、標準が 00:12 の確定の帯で成立させたものは仮想台帳でも通常 (00:13 の始値) になる / 助走中は見送り",
-       not ins(r7a) and r7a["vt"].nOc == 0 and [x[:4] for x in ins(r7b)] == [("in", 13, 1, 0)] and r7b["vt"].nOs[3] == 1 and r7b["vt"].n == [1, 0]
-       and len(r7b.mkts()) == 1 and not ins(r7c) and r7c["vt"].nOs[4] == 1 and r7c["vt"].nNs[4] == 1, f"{r7a.vlog} {r7b.vlog} {r7b['vt'].nOs} {r7b.mkts()} {r7c['vt'].nOs}")
-    # VO8 OFF: nothing is counted
-    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1, (2, 2): B12})
-    mark(b1, (2, 2))
-    r8 = run(b1, ov=dict(TC1, vtUse=False))
-    ck("VO8 集計 OFF (vtUse = false): 仮想台帳は何もしない。標準テスターの結果は ON と同じ",
-       not r8.vlog and r8["vt"].nOc == 0 and r8.trades() == r1.trades() and r8.counts() == r1.counts(), f"{r8.vlog}")
+    r4 = run_ticks(["ZC-D"], b1, ov=dict(TC1, fbUse=True), src=src)
+    ck("E4 始値の発注の上位足フィルターは足の開始時点 (前の足の確定時) の帯: 00:12 の確定で青になる帯では 00:12 の最初の実行で発注しない → 確定時の処理 (青) で発注予定 → "
+       "00:13 の最初の実行で発注",
+       len(r4.mkts()) == 1 and r4.mkts()[0][1] == 13 and "始値" not in r4.mkts()[0][4], f"{r4.mkts()}")
+    # E5 R0: without the var rollback (the processing piles up within a bar) the script stops at the next bar
+    try:
+        run_ticks(["ZC-D"], b1[:20], ov=TC1, rollback=False, src=src)
+        stopped = False
+    except ap.PineScriptStopped as ex:
+        stopped = "巻き戻っていない" in str(ex)
+    ck("E5 足の中の実行で var が巻き戻らない場合 (途中の tick の処理が積み重なる) は次の足の最初の実行で停止する (runtime.error)", stopped)
+    # E6 TC disabled (TE): the same decision (the 5-minute bar 3); the order at the first execution of the bar 4, filled at its next tick
+    #   (the setting OFF: ordered at the close of 3, filled at the open of 4)
+    b6 = rows_bars([UP, TOUCH, UP, UP, UP], zr.zc(2, 1, 4300.0), sig={3: [("TE", 1)]})
+    r6t = run_ticks(["ZC-D"], b6, tims=("TE",), src=src)
+    r6o = Runner(["ZC-D"], "OR", ("TE",), "OR", src=src).run(b6)
+    p4 = b6[4]["h"] if abs(b6[4]["h"] - b6[4]["o"]) < abs(b6[4]["l"] - b6[4]["o"]) else b6[4]["l"]
+    ck("E6 TC 無効 (TE だけ) の比較: 判断 (成立した 5分足 3・待機・件数) は設定 OFF と同じ。履歴 tick モードの約定は 5分足 4 の最初の実行で発注 → 次の tick "
+       "(設定 OFF は 3 の確定で発注 → 4 の始値)",
+       r6t.hist == r6o.hist and r6t.counts() == r6o.counts() and r6o.mkts()[0][1] == 3 and r6o.trades()[0][:4] == ("ZCTS-L", 1, tk(b6[4]["o"]), 4)
+       and r6t.mkts()[0][1] == 4 and r6t.trades()[0][:4] == ("ZCTS-L", 1, tk(p4), 4) and r6t.u(1).rSg == r6o.u(1).rSg,
+       f"{r6t.mkts()} {r6t.trades()} {r6o.mkts()} {r6o.trades()}")
     return res
 
 
 def add_tco(b1, seed, p=0.5):
-    """ZCTS-3d: mark a part of the TC signals established at the bar start (tcT default = the bar's time) as open-time (tcO)"""
+    """ZCTS-3e: mark a part of the TC signals established at the bar start (tcT default = the bar's time) as open-time (tcO)"""
     rnd = random.Random(seed * 31 + 5)
     for b in b1:
         o = {d: b["t"] for (k, d) in (b.get("sig") or ()) if k == "TC" and (b.get("tcT") or {}).get(d, b["t"]) == b["t"] and rnd.random() < p}
@@ -1993,55 +1997,60 @@ def add_tco(b1, seed, p=0.5):
     return b1
 
 
-def zcts3d_random():
-    """ZCTS-3d: the standard tester's trades equal 2e861e6 (history); the virtual ledger's invariants"""
+def zcts3e_random():
+    """ZCTS-3e: (1) the setting OFF (one execution per bar) == 2e861e6 even with open-time signals given; (2) the history tick mode with the
+    second tick at the open (open, open, path) == the setting OFF (no open-time signals): the same decisions, waits, counts, zone registrations
+    and trades (the deferred order fills at the open-priced second tick) — no duplicated processing over the ticks; (3) with open-time signals
+    the tick mode orders them at the bar's first execution (fills inside that bar) and keeps one position / one order per wait"""
     old = OLD_SRC("2e861e6")
-    if old is None:
-        check("VO-K 旧版 (2e861e6) を読めない", False)
-        return
-    bad, inv, n, ntr, nk = [], [], 0, 0, [0, 0, 0]
-    for seed in (1, 2, 3):
+    bad1, bad2, bad3, n, ntr, nex, ne = [], [], [], 0, 0, 0, 0
+    for seed in (1, 2):
         runs = []
-        for j in (0, 1, 2, 3):
-            bars = add_tco(add_newza(add_anom(add_sig(zs.zcs_bars(seed, 800), seed), seed)), seed + j)
+        for j in (0, 1, 2):
+            bars = add_tco(add_newza(add_anom(add_sig(zs.zcs_bars(seed, 500), seed), seed)), seed + j)
             zones, comb, tims, tim, ov = random_setup(seed, j)
             runs.append((bars, zones, comb, tims, tim, ov))
-        bars5 = add_anom(add_sig(zs.zcs_bars(seed, 400), seed), seed)
+            tims1 = tuple(x for x in tims if x != "TC") or ("TE",)      # TC disabled (the comparison setting)
+            runs.append((bars, zones, comb, tims1, tim, ov))
+        bars5 = add_anom(add_sig(zs.zcs_bars(seed, 240), seed), seed)
         for si, (zones, comb, tims, tim, ov) in enumerate(Z3_SETUPS):
-            b1 = add_tco(add_tc1(to_1m([dict(b) for b in bars5]), seed * 10 + si), seed * 10 + si)
-            runs.append((b1, zones, comb, tims, tim, ov))
+            runs.append((add_tco(add_tc1(to_1m([dict(b) for b in bars5]), seed * 10 + si), seed * 10 + si), zones, comb, tims, tim, ov))
         for (bars, zones, comb, tims, tim, ov) in runs:
-            rn = Runner(zones, comb, tims, tim, ov).run(bars)
-            ro = Runner(zones, comb, tims, tim, ov, src=old).run(bars)
             n += 1
-            ntr += len(rn.trades())
-            if not (rn.hist == ro.hist and rn.trades() == ro.trades() and rn.counts() == ro.counts()):
-                bad.append((seed, zones))
-            # invariants: in / out alternate (one position); an open-time entry = the bar's open at the bar's time on a bar with tcO; a 通常 entry =
-            #   the open of the bar after an order bar; the totals add up
-            pos, ok = 0, True
-            for x in rn.vlog:
-                if x[0] == "in":
-                    ok = ok and pos == 0
-                    pos = 1
-                    b = bars[x[1]]
-                    ok = ok and x[4] == tk(b["o"]) and x[5] == b["t"]
-                    if x[3] == 1:
-                        ok = ok and x[2] in (b.get("tcO") or {})
-                    nk[x[3]] += 1
-                else:
-                    ok = ok and pos == 1
-                    pos = 0
-                    nk[2] += 1 if x[2] == 0 else 0
-            v = rn["vt"]
-            ok = ok and sum(v.n) == sum(v.win) + sum(v.loss) + sum(v.unk) + (1 if v.pos != 0 else 0) and v.nOe == v.n[1]
-            if not ok:
-                inv.append((seed, zones))
-    check("VO-K 標準テスターの取引・件数・毎足の状態は 2e861e6 と一致 (履歴。5分チャートの乱数 3 系列 × 4 設定 + 1分チャートの TC 設定、始値成立の合図を混ぜた系列)",
-          not bad and ntr > 10, f"{bad} n={n} trades={ntr}")
-    check("VO-K 仮想台帳の不変条件: 同時保有 1 (エントリーと決済が交互)、エントリー価格 = その足の始値・時刻 = その足の time、始値成立は始値の合図のある足だけ、"
-          "件数 = 勝ち + 負け + 不明 + 未決済。始値成立・通常の両方が起きている",
-          not inv and nk[0] > 5 and nk[1] > 5, f"{inv} 通常 {nk[0]} 始値成立 {nk[1]} 不明 {nk[2]}")
+            rf = Runner(zones, comb, tims, tim, ov).run(bars)
+            if old is not None:
+                ro = Runner(zones, comb, tims, tim, ov, src=old).run(bars)
+                if not (rf.hist == ro.hist and rf.trades() == ro.trades() and rf.counts() == ro.counts()):
+                    bad1.append((seed, zones, tims))
+            nb = [dict(b) for b in bars]
+            for b in nb:
+                b.pop("tcO", None)
+            rf2 = Runner(zones, comb, tims, tim, ov).run(nb)
+            rt = run_ticks(zones, nb, comb, tims, tim, ov, ticks="open2")
+            ntr += len(rf2.trades())
+            nex += rt.n_exec
+            if not (rt.hist == rf2.hist and rt.trades() == rf2.trades() and rt.counts() == rf2.counts() and rt.zone_hist == rf2.zone_hist):
+                bad2.append((seed, zones, tims))
+            if "TC" in tims:
+                rt3 = run_ticks(zones, bars, comb, tims, tim, ov)
+                pos, ok = 0, True
+                for t_ in rt3.broker.trades_all():
+                    if "始値" in (next((m[4] for m in rt3.mkts() if m[1] == t_["obar"] and m[2] == t_["id"]), "") or ""):
+                        ne += 1
+                        ok = ok and t_["bar"] == t_["obar"] and "tcO" in bars[t_["bar"]]
+                    else:
+                        ok = ok and t_["bar"] == t_["obar"]
+                ok = ok and all(c["ord"] >= c["fill"] for c in rt3.counts().values())
+                if not ok:
+                    bad3.append((seed, zones))
+    check("E-K 設定 OFF (履歴で 1 足 1 回) は 2e861e6 と一致 (始値の合図の入力があっても。5分チャートの乱数 + TC 無効の比較設定 + 1分チャートの TC 設定)",
+          old is not None and not bad1, f"{bad1} n={n}")
+    check("E-K 履歴 tick モード (2 番目の tick = 始値) は設定 OFF と一致: 毎足の状態・待機・成立済み・件数 (接触・待機開始・期限切れ・発注・約定)・有効 Zone の登録・取引。"
+          "複数 tick の実行でも重複登録・待機本数の重複加算・重複発注なし (TC 無効の比較設定を含む)",
+          not bad2 and ntr > 10 and nex > 3 * n * 100, f"{bad2} trades={ntr} exec={nex}")
+    check("E-K 履歴 tick モード (始値の合図あり): 始値の発注は始値の合図のある足の最初の実行で出て同じ足の中で約定、ほかの発注 (発注予定) は決めた足の次の足の最初の実行で出て "
+          "その足の中で約定。発注 >= 約定 (反転・同時保有なし = broker が検出)",
+          not bad3 and ne > 3, f"{bad3} 始値の発注 {ne}")
 
 
 def zcts3_causality():
@@ -2565,7 +2574,7 @@ MUTATIONS = [
     ("待機中の接触で待機を作り直す (延長)", "                if u.w or array.get(w0, i)\n                    f_ztSkip(u, 0)\n", "                if false\n                    f_ztSkip(u, 0)\n"),
     ("タイミング AND を OR にする", "    ztAndT ? sel and all : any", "    any"),
     ("逆方向の合図も受け付ける", "int sd = u.d == 1 ? 0 : 1", "int sd = 0"),
-    ("両方向同時でも発注する", "int r = nSat > 1 ? 2 :", "int r = nSat > 9 ? 2 :"),
+    ("両方向同時でも発注する", "int r = nSat > 1 or eoNow ? 2 :", "int r = nSat > 9 or eoNow ? 2 :"),
     ("保有中でも発注する", "strategy.position_size != 0 ? 1 :", "false ? 1 :"),
     ("AND の共通帯を選択外の根拠で狭める代わりに、共通帯の上端を最初の根拠の上端にする", "int  qT = lv == 0 ? z.tt : math.min(array.get(iT, lv - 1), z.tt)",
      "int  qT = lv == 0 ? z.tt : array.get(iT, lv - 1)"),
@@ -2575,7 +2584,8 @@ MUTATIONS = [
     ("LONG で上端が最も低い候補を選ぶ", "r := ct > u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)", "r := ct < u.cT or (ct == u.cT and cl > u.cL) or (same and lowId)"),
     ("FVG の接近条件 (終値が FVG の外) を外す", "    not array.get(ZS_FVG, g) or (d == 1 ? c > z.tt : c < z.tb)", "    true"),
     ("離脱時間を外す", "if dist >= zcDepT or t1 - u.outT >= zcDepMs", "if dist >= zcDepT"),
-    ("SL / TP の値幅を 2 倍にする", "profit = zsXT, loss = zsXT", "profit = zsXT * 2, loss = zsXT"),
+    ("SL / TP の値幅を 2 倍にする", "strategy.exit(\"X\" + u.id, from_entry = u.id, profit = zsXT, loss = zsXT, comment_profit = \"TP\", comment_loss = \"SL\")\n                    u.nOrd += 1",
+     "strategy.exit(\"X\" + u.id, from_entry = u.id, profit = zsXT * 2, loss = zsXT, comment_profit = \"TP\", comment_loss = \"SL\")\n                    u.nOrd += 1"),
     ("上位足フィルターを見ない", "not f_zsFbOk(u.d) ? 3 : -1", "false ? 3 : -1"),
     ("AND 探索の打ち切りを強くしすぎる (最良と同じ上端の枝も切る)", "(not fnd or qT >= u.cT)", "(not fnd or qT > u.cT)"),
     ("OR の打ち切りで索引の幅の最大を使わない", "if fnd and (u.d == 1 ? z.tb + ix.maxW < u.cT : z.tb > u.cL)", "if fnd and (u.d == 1 ? z.tb < u.cT : z.tb > u.cL)"),
@@ -2611,8 +2621,10 @@ MUTATIONS += [
     ("ZCTS-3c: 早い発注を varip に記録しない (同じ足の後の更新・確定で出し直す)", "                ztEoT := time\n", "                ztEoT := ztEoT\n"),
     ("ZCTS-3c: 早い発注の待機を確定時に発注済みとして終えない", "            if u.w and not na(ztEoT) and ztEoT == time and ztEoD == u.d and ztEoW == u.nWait",
      "            if false and u.w and not na(ztEoT) and ztEoT == time and ztEoD == u.d and ztEoW == u.nWait"),
-    ("ZCTS-3c: 早い経路で既存の見送り条件 (上位足フィルター) を見ない", "not liveE ? 4 : strategy.position_size != 0 ? 1 : not f_zsFbOk(u.d) ? 3 : -1",
-     "not liveE ? 4 : strategy.position_size != 0 ? 1 : -1"),
+    ("ZCTS-3c: 早い経路で既存の見送り条件 (上位足フィルター) を見ない", "not (not fbUse or (not na(ztFbP) and (ztFbP == u.d or (ztFbP == 0 and fbFlatBoth)))) ? 3 : -1",
+     "false ? 3 : -1"),
+    ("ZCTS-3e: 履歴 tick モードでも確定時の処理の発注をその場で出す (途中の tick で注文)", "bool zDefer = barstate.ishistory and zTick", "bool zDefer = false"),
+    ("ZCTS-3e: 発注予定を毎実行で消さない (次の足以降も出し直す)", "        ztPoT := time\n    ztPdId := \"\"", "        ztPoT := time"),
 ]
 LIB_MUTATIONS = [
     ("ZCTS-3c ライブラリ: tcPeekOpen が状態の写しでなく元の状態で処理する", "    TcState x = f_tcCloneS(s)\n    array<int> r = na", "    TcState x = s\n    array<int> r = na"),
@@ -2636,7 +2648,7 @@ def mutations():
         m = src.replace(a, b, 1)
         caught = []
         try:
-            fs = fixed_suite(m) + za2_cases(m) + zcts3_cases(m)
+            fs = fixed_suite(m) + za2_cases(m) + zcts3_cases(m) + zcts3e_cases(m)
             if not all(x[1] for x in fs):
                 caught.append("F:" + next(x[0] for x in fs if not x[1])[:14])
         except Exception as ex:        # noqa: BLE001
@@ -2835,8 +2847,7 @@ def za2_static():
             self.u, self.l, self.i, self.a = u, l, i, a
     check("ZA-S f_zaGet (Python に変換して実行): 受け取った UDT の上限・下限・箱 ID・形成中フラグをそのまま返す (取得なし = na 4 つ)",
           env["f_zaGet"](Box(4302.5, 4290.0, 1767580800001, 1)) == (4302.5, 4290.0, 1767580800001, 1) and env["f_zaGet"](None) == (None, None, None, None))
-    check("ZA-S plot は 10 本 (Data Window のみ。待機 2・上位足の帯 1・ZCTS-3d の仮想取引 7)・描画は表 2 つ (診断・ZCTS-3d の始値約定を仮定した検証結果)",
-          len(re.findall(r"^plot\(", code, re.M)) == 10 and code.count("table.new(") == 2 and code.count("display = display.data_window)") == 10)
+    check("ZA-S plot は 3 本のまま (Data Window のみ)・描画は表 1 つ", len(re.findall(r"^plot\(", code, re.M)) == 3 and code.count("table.new(") == 1)
     zn = re.findall(r'^zsN(\d\d) = input\.bool\((true|false), "([^"]+)"', code, re.M)
     kp = re.findall(r'^zaKeep(\d) = input\.int\((\d+), "([^"]+)"', code, re.M)
     check("ZA-S 入力: Zone 条件 29 個 (zsN00..zsN28。26 / 27 / 28 = ZA-2H / ZA-8H / ZA-12H、初期 OFF)、箱数は時間足別に 6 個 (追加 3 足も初期 1)",
@@ -2865,10 +2876,11 @@ def static():
     head = code[code.index("strategy("):code.index("import ")]
     want = ["pyramiding                      = 0", "process_orders_on_close         = false", "calc_on_every_tick              = true",
             "calc_on_order_fills             = false", "commission_value                = 0", "slippage                        = 0",
-            "dynamic_requests                = true", "default_qty_type                = strategy.fixed", "default_qty_value               = 1",
+            "dynamic_requests                = true", "calc_on_every_history_tick      = true", "use_bar_magnifier               = true",
+            "default_qty_type                = strategy.fixed", "default_qty_value               = 1",
             "initial_capital                 = 10000", "margin_long                     = 0", "margin_short                    = 0"]
     check("S strategy() の約定設定: pyramiding 0・確定足で 1 回・process_orders_on_close false (成行は次の足の始値)・手数料 0・スリッページ 0・1 単位・"
-          "初期資金 10000・証拠金 0・dynamic_requests true", all(w in head for w in want), str([w for w in want if w not in head]))
+          "初期資金 10000・証拠金 0・dynamic_requests true・ZCTS-3e: calc_on_every_history_tick true・use_bar_magnifier true", all(w in head for w in want), str([w for w in want if w not in head]))
     z2 = z2_diffs(s, zcs)
     z3 = {"import (ライブラリ・別名 ltb)": [("import sekine3310/LabTimingXAU/2 as ltb", "import sekine3310/LabTimingXAU/3 as ltb")],
           "取得 (ZA / ZB / ZC / ZD / ZF / ZG の request・上位足フィルター)": [
@@ -2942,7 +2954,7 @@ def static():
           lt_req == [("15S", "tcEvt15"), ("30S", "tcEvt"), ("1", "tcEvt"), ("1", "tdSig")] and my_req == [("15S", "tcEvt15"), ("1", "tdSig")]
           and re.findall(r'request\.security_lower_tf\(syminfo\.tickerid, "(\w+)", (f_tcCurX?Req)\(\)', code) ==
           [("30S", "f_tcCurReq"), ("1", "f_tcCurReq"), ("15S", "f_tcCurXReq"), ("30S", "f_tcCurXReq"), ("1", "f_tcCurXReq")]
-          and "[t, ms, mb, o, sp, dp, l1, l2, h20, w20, h9, w9, tc, ss, ma, mz] = ltb.tcEvt()" in code and code.count("ignore_invalid_timeframe = true") == 8
+          and "[t, ms, mb, o, sp, dp, l1, l2, h20, w20, h9, w9, tc, ss, ma, mz] = ltb.tcEvt()" in code and code.count("ignore_invalid_timeframe = true") == 7
           and "tcHt := request.security(syminfo.tickerid, tcHtfTf, f_tcHtfReq(), lookahead = barmerge.lookahead_on)" in code
           and "[h1t, h1b, h1n, h2t, h2b, h2n, hc, hcn] = ltb.htfBand()" in code
           and re.sub(r"\s+", " ", blk(lab, "lt.tdSig(tdKPer", "ignore_invalid_timeframe = true)")).split("lt.tdSig")[1]
@@ -2973,39 +2985,29 @@ def static():
     single = n_req - len(tup)
     want_flags = ["if zaUse1", "if zaUse2", "if zaUse3", "if zaUse4", "if zaUse5", "if zaUse6", "if zbUse1", "if zcUse1", "if zcUse2", "if zcUse3", "if zcUse4",
                   "if zdUse1", "if zdUse2", "if zdUse3", "if zdUse4", "if zfUse1", "if zfUse2", "if zfUse3", "if zfUse4", "if zgUse1", "if zgUse4", "if zgUseD",
-                  "if fbUse", "if hlRun"] + ["if cTC"] * 7 + ["if cTC and tcSw"] * 6 + ["if vtUse and hlRun and ZC_CMS > 15000"] + ["if cTD and hlRun and barstate.isconfirmed"] * 2
-    check("S request 40 件 (上限 40。ZCTS-3 で +11: 5分足 B5 1・TC の上位足扱い 30秒 / 1分 / 5分 3・TD の秒チャート用 1・切替時点の 15秒 / 30秒 / 1分 / 5分 6。"
-          "ZCTS-3d で +1: 仮想台帳の SL / TP の順序用の下位足 [open, high, low] (タプル 3))。"
+                  "if fbUse", "if hlRun"] + ["if cTC"] * 7 + ["if cTC and tcSw"] * 6 + ["if cTD and hlRun and barstate.isconfirmed"] * 2
+    check("S request 39 件 (上限 40。ZCTS-3 で +11: 5分足 B5 1・TC の上位足扱い 30秒 / 1分 / 5分 3・TD の秒チャート用 1・切替時点の 15秒 / 30秒 / 1分 / 5分 6)。"
           "どれも if <必要 / 選択> の中 (TC は時間足ごとにチャート足との長さで 下位足配列 / チャート自身 / 上位足のどれか 1 つ)。タプル要素 75 (ZC 16 + ZD 12 + ZF 24 + "
-          "TC 15秒 20 + TD 3 + ZCTS-3d 3。TC 30秒 / 1分の下位足は UDT の配列に変更)、単独の戻り値 25 (ZA の UDT 6・ZB-1m・ZG 3・フィルター・TC 上位足・B5・TC TcCur 3・TD・"
-          "TC 30秒 / 1分の UDT 配列 2・切替時点 6) = 103 (上限 127)",
-          n_req == 40 and flags == want_flags and sum(tup) == 78 and single == 25 and sum(tup) + single <= 127, f"{n_req} {flags} {tup} {single}")
-    # ZCTS-3d: the virtual ledger calls no strategy.*, reads the open-time check with the open-time data only (tcO*), and the lower-TF request is [open, high, low]
-    vblk = blk(s, "    // ---- (V) ZCTS-3d:", "    st.nNode := 0\n")
-    vfun = blk(s, "// ---- ZCTS-3d: 始値約定を仮定した検証結果 (仮想台帳。strategy.* を呼ばない) ----", "// ZCTS-3: チャート足 (15秒")
-    vto = between(s, VB, VE)
-    tco_def = blk(s, "    if (barstate.isrealtime and not barstate.isconfirmed) or (vtUse and barstate.isconfirmed)", "            tcO30 := tcQ30")
-    check("S ZCTS-3d 仮想台帳: strategy.* を呼ばない (区間 (V) と f_vt*)、始値の判定は ltb.tcPeekOpen に開始判定データ tcO15..tcO300 (確定済みの値と始値だけ。"
-          "15秒足の行の高値・安値・終値は na) だけを渡す (確定した足でも取り出す)。始値の判定は f_ztFeedChk・(0) の TC の更新より前、"
-          "上位足は前の足の確定時の帯 (vt.fb)、決済の下位足は request.security_lower_tf(…, [open, high, low])",
-          "strategy." not in "\n".join(ap.strip_comment(x) for x in (vblk + vfun).split("\n")) and "ltb.tcPeekOpen(tcS, tcXs, tcCfg, tcSw, tcO15, tcO30, tcO60, tcO300," in vto
-          and "f_tcOne(tcMe, na, na, na, na)" in tco_def and "tcO15  := tcN15 and ZC_CMS == 15000 ? f_tcOne(tcMe, na, na, na, na) : na" in tco_def
-          and s.index("    // ---- (V) ZCTS-3d:") < s.index("        f_ztFeedChk()\n") < s.index(CB) and "f_vtFbOk(u.d, vt.fb)" in vblk
-          and "vt.fb := fbBand" in s and '[open, high, low], ignore_invalid_timeframe = true)' in s and "high" not in vto and "close" not in vto,
-          str(len(vblk)))
+          "TC 15秒 20 + TD 3。TC 30秒 / 1分の下位足は UDT の配列に変更)、単独の戻り値 25 (ZA の UDT 6・ZB-1m・ZG 3・フィルター・TC 上位足・B5・TC TcCur 3・TD・"
+          "TC 30秒 / 1分の UDT 配列 2・切替時点 6) = 100 (上限 127)",
+          n_req == 39 and flags == want_flags and sum(tup) == 75 and single == 25 and sum(tup) + single <= 127, f"{n_req} {flags} {tup} {single}")
     lg = "\n".join(ap.strip_comment(x) for x in logic_text(s).split("\n"))
-    _raw = logic_text(s).split("// ==== ZCTS early (begin) ====")
-    main_if = "\n".join(ap.strip_comment(x) for x in _raw[0].split("\n"))
-    early = "\n".join(ap.strip_comment(x) for x in _raw[1].split("\n")) if len(_raw) > 1 else ""
-    check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 3 か所 ((2) の待機の成立と ZCTS-3b の "
-          "接触足の確定時刻の成立は確定した足の処理 (if hlRun and barstate.isconfirmed) の中、ZCTS-3c の早い発注はリアルタイムのまだ確定していない更新だけ)、"
-          "strategy.exit は profit / loss (ティック) 3 か所、strategy.cancel は ZCTS-3b の両方向同時の取り消し 2 か所だけ、strategy.close なし。"
+    _lt = logic_text(s)
+    _i, _j = _lt.index("// ==== ZCTS early (begin) ===="), _lt.index("// ==== ZCTS early (end) ====")
+    main_if = "\n".join(ap.strip_comment(x) for x in (_lt[:_i] + _lt[_j:]).split("\n"))
+    early = "\n".join(ap.strip_comment(x) for x in _lt[_i:_j].split("\n"))
+    check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 4 か所 ((2) の待機の成立と ZCTS-3b の "
+          "接触足の確定時刻の成立は確定した足の処理 (if hlRun and barstate.isconfirmed) の中で、履歴 tick モード (zDefer) では発注予定にする。"
+          "ZCTS-3e の発注予定の発注と、早い発注 (リアルタイムのまだ確定していない更新 / 履歴 tick モードの足の最初の実行) は確定時の処理より前の「ZCTS early」)、"
+          "strategy.exit は profit / loss (ティック) 4 か所、strategy.cancel は ZCTS-3b の両方向同時の取り消し 2 か所だけ (履歴 tick モードは予定を消す)、strategy.close なし。"
           "早い経路は Zone・5分足・接触・武装・待機の開始 / 期限を扱わない",
-          not re.search(r"\brequest\.|\bta\.", lg) and not re.search(r"\w\[", lg) and lg.count("strategy.entry(") == 3 and "limit" not in lg
-          and main_if.count("strategy.entry(") == 2 and "\nif hlRun and barstate.isconfirmed\n" in main_if
-          and "\nif hlRun and barstate.isrealtime and not barstate.isconfirmed and cTC" in early and early.count("strategy.entry(") == 1
+          not re.search(r"\brequest\.|\bta\.", lg) and not re.search(r"\w\[", lg) and lg.count("strategy.entry(") == 4 and "limit" not in lg
+          and main_if.count("strategy.entry(") == 2 and "\nif hlRun and barstate.isconfirmed\n" in main_if and main_if.count("if zDefer\n") == 3
+          and "((barstate.isrealtime and not barstate.isconfirmed) or (barstate.ishistory and zTick and zFirst))" in early.replace("\n     ", " ")
+          and early.count("strategy.entry(") == 2 and "if zFirst and (na(ztPoT) or ztPoT != time)" in early
+          and _lt.index("// ==== ZCTS early (end) ====") < _lt.index("\nif hlRun and barstate.isconfirmed\n")
           and not any(w in early for w in ("f_lbAdd", "u.nWait +=", "u.w     := true", "f_ztEnd", "st.nBars +=", "f_ztContact", "u.arm  "))
-          and "stop =" not in lg and lg.count("strategy.exit(") == 3 and lg.count("profit = zsXT, loss = zsXT") == 3
+          and "stop =" not in lg and lg.count("strategy.exit(") == 4 and lg.count("profit = zsXT, loss = zsXT") == 4
           and not re.search(r"strategy\.(close|close_all|cancel_all)\(", code) and code.count("strategy.cancel(") == 2
           and "strategy.cancel(u.id)" in code and 'strategy.cancel("X" + u.id)' in code)
     # inputs
@@ -3029,7 +3031,7 @@ def static():
     check("S 診断の表: 選択 Zone と AND / OR、タイミングと AND / OR、方向・N、接触時刻・経過本数・成立済み / 未成立、件数 (接触・待機開始・期限切れ・発注・約定)、"
           "見送り理由、「チャートに読み込まれた足だけの診断値。Deep Backtesting の取引一覧・成績とは対象期間が違う」",
           all(w in s for w in ("Zone 条件", "タイミング", "N = ", "接触 \" + str.format_time(u.wTime", "成立済み", "未成立", "待機開始", "期限切れ", "発注",
-                                "約定", "見送り", "チャートに読み込まれた足だけの診断値。Deep Backtesting の取引一覧・成績とは対象期間が違う")) and code.count("table.new(") == 2)
+                                "約定", "見送り", "チャートに読み込まれた足だけの診断値。Deep Backtesting の取引一覧・成績とは対象期間が違う")) and code.count("table.new(") == 1)
     # git status
     mine = {"ZoneConfluenceTimingStrategyXAU.pine", "tests/zcts_sim.py", "ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md", "LabTimingXAU.pine"}
     try:
@@ -3066,9 +3068,9 @@ def main():
     zcts3_same_as_old()
     zcts3_causality()
     zcts3c_hist_same()
-    for name, ok, det in zcts3d_cases():
+    for name, ok, det in zcts3e_cases():
         check(name, ok, det)
-    zcts3d_random()
+    zcts3e_random()
     for path, mark, tf_s, side in IMAGE_CASES:
         found, _ = image_case(path, mark, tf_s, quiet=True)
         check(f"IMG 丸付き画像 {mark} ({tf_s}秒): {side} の TC が成立", any(dr == side for _, dr, _ in found), str(found))
