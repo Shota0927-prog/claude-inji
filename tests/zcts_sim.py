@@ -53,7 +53,8 @@ DOC = os.path.join(ROOT, "ZONE_CONFLUENCE_TIMING_STRATEGY_XAU_ja.md")
 LB, LE = "// ==== ZCTS Logic (begin) ", "// ==== ZCTS Logic (end) "
 SB, SE = "// ==== ZCS Select (begin) ", "// ==== ZCS Select (end) "
 TB, TE_ = "    // ==== ZCTS timing (begin) ====", "    // ==== ZCTS timing (end) ===="
-CB, CE = "    // ==== ZCTS tc (begin) ====", "    // ==== ZCTS tc (end) ===="       # ZCTS-3: the per-chart-bar TC (library tcStepC; given as input tcNow)
+CB, CE = "    // ==== ZCTS tc (begin) ====", "    // ==== ZCTS tc (end) ===="
+OB, OE = "    // ==== ZCTS tco (begin) ====", "    // ==== ZCTS tco (end) ===="     # ZCTS-3c: the realtime open-time TC (library tcPeekOpen; given as input tcOpen)       # ZCTS-3: the per-chart-bar TC (library tcStepC; given as input tcNow)
 M1, M5 = 60_000, 300_000
 T0 = zr.T0
 MT = 0.01
@@ -80,10 +81,11 @@ def between(t, a, b):
 
 def logic_text(src, with_timing=False):
     lg = between(src, LB, LE)
-    if CB in lg:
-        i = lg.index(CB)
-        j = lg.index(CE, i) + len(CE)
-        lg = lg[:i] + lg[j:]
+    for a_, b_ in ((CB, CE), (OB, OE)):
+        if a_ in lg:
+            i = lg.index(a_)
+            j = lg.index(b_, i) + len(b_)
+            lg = lg[:i] + lg[j:]
     if not with_timing:
         i = lg.index(TB)
         j = lg.index(TE_, i) + len(TE_)
@@ -197,7 +199,9 @@ class Runner:
                    strategy__closedtrades__entry_id=lambda i: br.closed[i]["id"], strategy__closedtrades__entry_bar_index=lambda i: br.closed[i]["bar"],
                    fbFlatBoth=inp["fbFlat"] == "両方向を許可", fbBand=None, labTe15T=None, labTe15B=None, labTe15t=None,
                    labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="", ztFine=fine_of(inp),
-                   strategy__opentrades__entry_time=lambda i: self.t_of[br.trade["bar"]],
+                   ztTcOnly=bool(inp["cTC"] and not inp["cTA"] and not inp["cTE"] and not inp["cTD"]),
+                   strategy__opentrades__entry_time=lambda i: br.trade.get("t", self.t_of[br.trade["bar"]]),
+                   barstate__isrealtime=False, timenow=None, tcOpen=[None, None],
                    str__format_time=lambda t, f, tz: __import__("datetime").datetime.fromtimestamp(t / 1000, tz=__import__("datetime").timezone.utc)
                    .strftime(f.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d").replace("HH", "%H").replace("mm", "%M").replace("ss", "%S")))
         scratch = dict(env)
@@ -215,6 +219,31 @@ class Runner:
         self.t_of = []
         self.d5_idx = []
 
+    def tick(self, b, price, tc_open=None, t_now=None):
+        """ZCTS-3c: a realtime update of the not yet confirmed chart bar b (calc_on_every_tick): a pending market order fills at this update's
+        price first; the logic runs with barstate.isconfirmed = false; var state is rolled back afterwards (varip kept, orders kept).
+        tc_open = {side: time} = the open-time TC of this bar (ltb.tcPeekOpen)."""
+        import copy as _cp
+        e, br = self.env, self.broker
+        bi = self.bi + 1
+        tnow = t_now if t_now is not None else b["t"] + 1000
+        if br.mkt:
+            br.bar = bi
+            br._open(tk(price))
+            if br.trade is not None and br.trade["bar"] == bi:
+                br.trade["t"] = tnow
+        snap = _cp.deepcopy({k: e[k] for k in e["_VARS"]})
+        e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=bi, barstate__isconfirmed=False, barstate__isrealtime=True,
+                 open=b["o"], high=price, low=price, close=price, d5=False, timenow=tnow,
+                 tcOpen=[(tc_open or {}).get(1), (tc_open or {}).get(-1)],
+                 strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
+        br.bar = bi
+        exec(self.code, e)
+        for k, v in snap.items():
+            e[k] = v
+        e.update(barstate__isrealtime=False, tcOpen=[None, None])
+        return self
+
     def step(self, b):
         self.bi += 1
         e, br = self.env, self.broker
@@ -225,7 +254,7 @@ class Runner:
         d5 = b.get("d5", True)
         b5 = b.get("b5", b) if d5 else {}
         tc_chart = b.get("tc", b["t"] + M5)
-        e.update(time=b["t"], time_close=tc_chart, bar_index=self.bi, barstate__isconfirmed=True, open=o, high=h, low=l, close=c,
+        e.update(time=b["t"], time_close=tc_chart, bar_index=self.bi, barstate__isconfirmed=True, barstate__isrealtime=False, open=o, high=h, low=l, close=c,
                  zbMa1=b5.get("m1"), zbMa2=b5.get("m5"), fbBand=b.get("fb"), d5=d5,
                  b5t=b5.get("t"), b5tc=b5.get("tc", b5["t"] + M5) if d5 else None, b5o=b5.get("o"), b5h=b5.get("h"), b5l=b5.get("l"), b5c=b5.get("c"),
                  strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
@@ -502,7 +531,7 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim, fine=None):
                         u["n"]["wait"] += 1
                         # ZCTS-3b: fine contact -> a TC established exactly at this chart bar's close is accepted on this bar
                         tct = bar.get("tcT") or {}
-                        if fine and "TC" in tims and ((("TC", d) in sigc and tct.get(d, t) == tc) or ("TCE", d) in sigc):
+                        if (fine or set(tims) == {"TC"}) and "TC" in tims and ((("TC", d) in sigc and tct.get(d, t) == ct1) or ("TCE", d) in sigc):
                             u["w"]["f"].add("TC")
                             if ((len(tims) > 0 and all(x in u["w"]["f"] for x in tims)) if tim == "AND" else True):
                                 sat3.append(d)
@@ -1455,6 +1484,63 @@ def zcts3_cases(src=None):
     ck("WB5 接触足の確定での発注にも既存の見送り条件 (上位足フィルター = 見送り 3、助走 = 見送り 4) が効き、待機は終わる (後で遅れて入らない)",
        not rb5a.mkts() and rb5a.u(1).nSk[3] == 1 and rb5a.u(1).nSat == 1 and not rb5b.mkts() and rb5b.u(1).nSk[4] == 1,
        f"{rb5a.counts()} {rb5b.counts()}")
+    # ZCTS-3c ②: TC 5分単独 (5-minute contacts): contact on the 5-minute bar 2 + a TC established exactly at its close (00:15) -> order at that close
+    #   (the chart bar 00:14) -> filled at 00:15 = the open of the 5-minute bar 3. A TC inside the bar (00:12 / 00:14 start) is not used.
+    rows4c = [UP, TOUCH, UP, UP, UP, UP]
+    b5, b1 = m1_rows_bars(rows4c, zr.zc(2, 1, 4300.0))
+    at_close(b1, (2, 4))
+    rc1 = run(["ZC-D"], b1, ov=TC5)
+    b5x, b1x = m1_rows_bars(rows4c, zr.zc(2, 1, 4300.0), tc1={(2, 2): [L], (2, 4): [L]})
+    rc2 = run(["ZC-D"], b1x, ov=TC5)
+    b5y, b1y = m1_rows_bars(rows4c, zr.zc(2, 1, 4300.0))
+    rc3 = run(["ZC-D"], b1y, ov=TC5)
+    b5t, b1t = m1_rows_bars(rows4c, zr.zc(2, 1, 4300.0), sig5={})
+    at_close(b1t, (2, 4))
+    rc4 = run(["ZC-D"], b1t, tims=("TC", "TE"), ov=TC5)
+    ck("WC1 5分単独: 接触した 5分足 2 の確定時刻 00:15 ちょうどに成立した TC → その確定 (チャート足 00:14) で発注 → 00:15 の始値 (5分足 3 の始値) で約定。"
+       "5分足の途中の合図 (00:12・00:14 の始まり) は使わない / 確定時刻の TC なし = 待機だけ / TC 以外のタイミングも選ぶ設定 (TC + TE) では従来どおり使わない",
+       len(rc1.mkts()) == 1 and rc1.mkts()[0][1] == 14 and rc1.trades()[0][3] == 15 and rc1.u(1).nWait == 1 and rc1.u(1).nOrd == 1
+       and orc1(rc1, b1, b5, ["ZC-D"])[0] and not rc2.mkts() and rc2.u(1).nWait == 1 and orc1(rc2, b1x, b5x, ["ZC-D"])[0]
+       and not rc3.mkts() and rc3.u(1).nWait == 1 and not rc4.mkts() and rc4.u(1).nWait == 1 and orc1(rc4, b1t, b5t, ["ZC-D"], tims=("TC", "TE"))[0],
+       f"{rc1.mkts()} {rc1.trades()} {rc2.mkts()} {rc4.mkts()}")
+    #   a wait active at the start of the 5-minute bar ends there; a new contact on that bar with a close TC does not create a new wait
+    AW5 = (4308, 4314, 4307.5, 4313)
+    rows4b = [UP, TOUCH, AW5, (4313, 4314, 4301.5, 4306), UP, UP]
+    b5, b1 = m1_rows_bars(rows4b, zr.zc(2, 1, 4300.0), tc1={(4, 0): [L]})
+    at_close(b1, (4, 4))
+    rc5 = run(["ZC-D"], b1, ov=dict(TC5, ztN=12))
+    ck("WC2 5分単独: 足の開始時点で待機中 → 同じ 5分足 4 で待機が成立して終了 + 再接触 + 確定時刻の TC → 発注は 1 回、新しい待機は作らない (待機中の接触)",
+       len(rc5.mkts()) == 1 and rc5.u(1).nWait == 1 and rc5.u(1).nSk[0] == 1 and rc5.u(1).nOrd == 1 and orc1(rc5, b1, b5, ["ZC-D"])[0], f"{rc5.counts()} {rc5.mkts()}")
+    # ZCTS-3c ①: realtime updates (calc_on_every_tick). The wait started on the 1-minute bar 00:11; the bar 00:12's open completes a TC (open-time
+    #   start check): the first update of 00:12 orders, the next update's price fills (not the open, not back in time); the confirmation of 00:12 does
+    #   not order again and counts the wait once (not as 保有中)
+    def rt(b1, ri, ticks, ov=TC1, zones=("ZC-D",)):
+        r = Runner(list(zones), "OR", ("TC",), "OR", ov, src=src)
+        for i, b in enumerate(b1):
+            if i == ri:
+                for (px, tco, tn) in ticks:
+                    r.tick(b, px, tco, tn)
+            r.step(b)
+        return r
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    rr1 = rt(b1, 12, [(4305.0, {L: tm(12)}, tm(12) + 1000), (4305.4, {L: tm(12)}, tm(12) + 3000), (4305.6, {L: tm(12)}, tm(12) + 9000)])
+    u1 = rr1.u(1)
+    rh = run(["ZC-D"], b1, ov=TC1)
+    ck("WR1 リアルタイム (毎更新): 始値で成立した TC (00:12) → 00:12 の最初の更新で発注 → 次の更新の価格 4305.40 で約定 (00:12:03。始値・成立時刻へ遡らない)。"
+       "同じ足の後の更新・確定では出し直さない (発注 1・成立 1・約定 1・保有中の見送り 0)。同じ系列の履歴の実行は確定で判定 → 次の足 00:13 の始値で約定",
+       len(rr1.mkts()) == 1 and rr1.mkts()[0][1] == 12 and rr1.trades()[0][2] == tk(4305.4) and rr1.trades()[0][3] == 12
+       and u1.nOrd == 1 and u1.nSat == 1 and u1.nFill == 1 and u1.nSk[1] == 0 and u1.rSg == tm(12) and u1.rOd == tm(12) + 1000 and u1.rFl == tm(12) + 3000
+       and not u1.w and rh.trades()[0][3] == 13, f"{rr1.mkts()} {rr1.trades()} {rr1.counts()} {u1.rOd} {u1.rFl} {rh.trades()}")
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    for x in b1:
+        x["fb"] = -1
+    rr2 = rt(b1, 12, [(4305.0, {L: tm(12)}, tm(12) + 1000), (4305.4, {L: tm(12)}, tm(12) + 3000)], ov=dict(TC1, fbUse=True))
+    b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 2): [L]})
+    rr3 = rt(b1, 11, [(4305.0, {L: tm(11)}, tm(11) + 1000)])
+    ck("WR2 リアルタイムの早い発注も既存の見送り条件 (上位足フィルター) に従い、見送りは確定時の通常の処理で 1 回だけ数える。接触 (待機の開始) は早めない: "
+       "接触した足 (00:11) の更新では待機が無いので発注しない",
+       not rr2.mkts() and rr2.u(1).nSk[3] == 1 and rr2.u(1).nSat == 1 and len(rr3.mkts()) == 1 and rr3.mkts()[0][1] == 12,
+       f"{rr2.counts()} {rr3.mkts()}")
     # W2 signals before the contact and on the contact 1-minute bar are not used; a signal later in the same 5-minute bar is
     b5, b1 = m1_rows_bars(rows, zr.zc(2, 1, 4300.0), m1rows={(2, 1): TOUCH1}, tc1={(2, 0): [L], (2, 1): [L]})
     r2 = run(["ZC-D"], b1, ov=TC1)
@@ -1686,6 +1772,38 @@ def zcts3_same_as_old():
     check("W-K TC を選ばない設定 (TA / TE / TD) は 1分チャートでも旧版 (5分チャート) と一致: 約定 (5分足・価格)・決済 (価格・5分足)・件数・5分足ごとの状態と有効 Zone "
           "(1分足は 5分足の値動きを broker の経路どおりに分けたもの。次の 5分の最初の 1分足の始値 = 5分足の始値)",
           not bad1 and n1 == 24 and ntr1 > 10 and nz > 1000, f"{bad1} trades={ntr1}")
+
+
+def zcts3c_hist_same():
+    """ZCTS-3c: the history (one confirmed execution per bar) equals ff3b540 (5-minute chart random setups / 1-minute chart TC setups)"""
+    old = OLD_SRC("ff3b540")
+    if old is None:
+        check("W-K 旧版 (ff3b540) を読めない", False)
+        return
+    bad, n, ntr = [], 0, 0
+    for seed in (1, 2, 3):
+        for j in (0, 1, 2, 3):
+            bars = add_newza(add_anom(add_sig(zs.zcs_bars(seed, 800), seed), seed))
+            zones, comb, tims, tim, ov = random_setup(seed, j)
+            rn = Runner(zones, comb, tims, tim, ov).run(bars)
+            ro = Runner(zones, comb, tims, tim, ov, src=old).run(bars)
+            n += 1
+            ntr += len(rn.trades())
+            if not (rn.hist == ro.hist and rn.trades() == ro.trades() and rn.counts() == ro.counts()):
+                bad.append(("5m", seed, j))
+        bars5 = add_anom(add_sig(zs.zcs_bars(seed, 400), seed), seed)
+        for si, (zones, comb, tims, tim, ov) in enumerate(Z3_SETUPS):
+            if set(tims) == {"TC"} and not fine_of(dict(ap.inputs(read(PINE)), **sel_inputs(zones, comb, tims, tim), **ov)):
+                continue           # TC only with 5-minute contacts: ② (the contact-bar close TC) is new in ZCTS-3c
+            b1 = add_tc1(to_1m([dict(b) for b in bars5]), seed * 10 + si)
+            rn = Runner(zones, comb, tims, tim, ov).run(b1)
+            ro = Runner(zones, comb, tims, tim, ov, src=old).run(b1)
+            n += 1
+            ntr += len(rn.trades())
+            if not (rn.hist == ro.hist and rn.trades() == ro.trades() and rn.counts() == ro.counts()):
+                bad.append(("1m", seed, si))
+    check("W-K ZCTS-3c: 履歴の実行 (足ごとに確定で 1 回) は ff3b540 と一致 (5分チャートの乱数 3 系列 × 4 設定、1分チャートの TC 設定。取引・件数・毎足の状態)",
+          not bad and ntr > 10, f"{bad} n={n} trades={ntr}")
 
 
 def zcts3_causality():
@@ -1999,6 +2117,72 @@ def model_sigX(T, b15, tfs, xp, useA):
     return out
 
 
+def libo_cases():
+    """ZCTS-3c: tcPeekOpen (the open-time start check on a copy of the state)"""
+    import sss_sim as ss
+    from datetime import datetime, timezone
+    env = lib_env()
+    env["TcX"].copy = lambda self: __import__("copy").copy(self)
+    T0_ = int(datetime(2026, 1, 5, 1, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    def run(T, b15, tfs, cms, useA, sw=False, xp=None):
+        st = env["tcNew"]()
+        xs = env["tcXNew"]()
+        cfg = tc_cfg(env, useA)
+        rk = {r: dict(zip(tfs[r][0], tfs[r][1])) for r in range(4)}
+        lens = (S15, 30_000, M1, 5 * M1)
+        out, pk = {}, {}
+        for cs in sorted({t - t % cms for t in T}):
+            ce = cs + cms
+            env.update(time=cs, time_close=ce)
+            # the open-time packs: timeframes >= the chart bar that start at cs (H / L / C / TC of the 15-second row = na)
+            qo = []
+            for r in range(4):
+                ps = [rk[r][cs]] if lens[r] >= cms and cs in rk[r] else []
+                qo.append(ltf(env, ps, [dict(h=None, l=None, c=None, TC=None)] * len(ps)) if r == 0 else ltf(env, ps))
+            po = env["tcPeekOpen"](st, xs, cfg, sw, qo[0], qo[1], qo[2], qo[3], cms, None, None, None, None, None, None, None, None)
+            for q, v in enumerate(po):
+                if v is not None and v == cs:
+                    pk[(cs, q // 2, q % 2)] = v
+            idx = [i for i, t in enumerate(T) if cs <= t < ce]
+            rows = [dict(h=b15[i]["h"], l=b15[i]["l"], c=b15[i]["c"], TC=T[i] + S15) for i in idx]
+            q15 = ltf(env, [rk[0][T[i]] for i in idx], rows)
+            qs = [ltf(env, [rk[r][k] for k in sorted(rk[r]) if cs <= k < ce]) for r in (1, 2, 3)]
+            if sw:
+                ws = [ltf(env, [xp[r][k] for k in sorted(xp.get(r, {})) if cs < k <= ce]) for r in range(4)]
+                sig = env["tcStepX"](st, xs, cfg, q15, qs[0], qs[1], qs[2], ws[0], ws[1], ws[2], ws[3], cms, None, None, None, None, None, None, None, None)
+            else:
+                sig = env["tcStepC"](st, cfg, q15, qs[0], qs[1], qs[2], cms, None, None, None, None, None, None, None, None)
+            for q, v in enumerate(sig):
+                if v is not None:
+                    out[(cs, q // 2, q % 2)] = v
+        return out, pk
+    same = sub = npk = 0
+    for seed in (515, 522, 526):
+        rng = ss.random.Random(seed)
+        b15 = ss.regime_bars(rng, 960, vol=rng.choice([0.3, 0.8]))
+        T = [T0_ + i * S15 for i in range(len(b15))]
+        tfs = ss.series_tfs(T, b15)
+        for useA in ((False, False, True, False), (False, False, False, True), (False, False, True, True)):
+            out, pk = run(T, b15, tfs, 60_000, useA)
+            same += out == run_lib(env, T, b15, tfs, 60_000, useA)
+            sub += all(out.get(k) == v for k, v in pk.items())
+            npk += len(pk)
+    H = 3600_000
+
+    def hm(h_, mi, se=0):
+        return T0_ - T0_ % (24 * H) + h_ * H + mi * M1 + se * 1000
+    T, b15, tfs = ss.hand_case(hm(1, 0), 80, {}, {}, {(2, hm(1, 3)): (2, 0)})
+    o1, p1 = run(T, b15, tfs, 60_000, (False, False, True, False))
+    T, b15, tfs = ss.hand_case(hm(1, 0), 80, {}, {}, {(2, hm(1, 3)): (4, 0)})
+    o2, p2 = run(T, b15, tfs, 60_000, (False, False, True, False), sw=True, xp={0: {}, 1: {}, 2: {}, 3: {}})
+    check("L tcPeekOpen (/3、ZCTS-3c): 1分足 01:03 の始値で成立する開始判定 → その 1分足の始値の時点 (状態の写しの上) で 01:03 を返す (tcStepC はその足の確定で同じ "
+          "01:03)。切替時点では始値でしか判定できない STB の開始時の転換 (mask 4) を始値の時点で返す。呼んでも状態は変わらない (乱数 3 系列 × 3 設定で tcStepC の結果が同じ)、"
+          "返した合図はすべてその足の確定の結果に含まれる",
+          p1 == {(hm(1, 3), 0, 0): hm(1, 3)} and o1 == {(hm(1, 3), 0, 0): hm(1, 3)} and p2 == {(hm(1, 3), 0, 0): hm(1, 3)} and o2 == p2
+          and same == 9 and sub == 9 and npk >= 1, f"{p1} {o1} {p2} {o2} same={same} sub={sub} npk={npk}")
+
+
 def libx_cases():
     import sss_sim as ss
     from datetime import datetime, timezone
@@ -2184,7 +2368,16 @@ MUTATIONS = [
     ("ZCTS-3: 細かい接触でも武装を 5分足の終値で", "if f_ztBest(u, ztFine ? cC : cT)", "if f_ztBest(u, cT)"),
     ("ZCTS-3: 期限切れを 5分足以外の足でも数える", "else if d5 and b5i - u.wBar >= ztN", "else if b5i - u.wBar >= ztN"),
 ]
+MUTATIONS += [
+    ("ZCTS-3c: 5分の接触足の確定時刻の TC を受け付けない", "if cTC and (ztFine or ztTcOnly)", "if cTC and ztFine"),
+    ("ZCTS-3c: 早い発注を varip に記録しない (同じ足の後の更新・確定で出し直す)", "                ztEoT := time\n", "                ztEoT := ztEoT\n"),
+    ("ZCTS-3c: 早い発注の待機を確定時に発注済みとして終えない", "            if u.w and not na(ztEoT) and ztEoT == time and ztEoD == u.d and ztEoW == u.nWait",
+     "            if false and u.w and not na(ztEoT) and ztEoT == time and ztEoD == u.d and ztEoW == u.nWait"),
+    ("ZCTS-3c: 早い経路で既存の見送り条件 (上位足フィルター) を見ない", "not liveE ? 4 : strategy.position_size != 0 ? 1 : not f_zsFbOk(u.d) ? 3 : -1",
+     "not liveE ? 4 : strategy.position_size != 0 ? 1 : -1"),
+]
 LIB_MUTATIONS = [
+    ("ZCTS-3c ライブラリ: tcPeekOpen が状態の写しでなく元の状態で処理する", "    TcState x = f_tcCloneS(s)\n    array<int> r = na", "    TcState x = s\n    array<int> r = na"),
     ("ZCTS-3 ライブラリ: 切替時点でも確定時刻ちょうどのイベントを次のチャート足へ送る", "            f_tcSeqRun(s, c, p, d, true)\n", "            f_tcSeqRun(s, c, p, d, false)\n"),
     ("ZCTS-3 ライブラリ: 切替時点で STB の始値ギャップ (mask 4) を捨てる", "                        f_tcEmit(tsx, tcg, 0, s0, 1, i, 1, f_tcBit4(ms), f_tcBit4(mb), s0)",
      "                        f_tcEmit(tsx, tcg, 0, s0, 1, i, 1, 0, 0, s0)"),
@@ -2256,6 +2449,7 @@ def lib_mutations():
         try:
             lib_cases()
             libx_cases()
+            libo_cases()
             caught = [x[0][:20] for x in RESULTS[n0:] if not x[1]]
         except Exception as ex:        # noqa: BLE001
             caught = ["raised " + repr(ex)[:60]]
@@ -2430,7 +2624,7 @@ def static():
           s.startswith("//@version=6\n") and len(re.findall(r"^strategy\(", code, re.M)) == 1 and "indicator(" not in code
           and not re.search(r"\balert(condition)?\s*\(", code) and "PINE_NOT_VERIFIED" in s[:600])
     head = code[code.index("strategy("):code.index("import ")]
-    want = ["pyramiding                      = 0", "process_orders_on_close         = false", "calc_on_every_tick              = false",
+    want = ["pyramiding                      = 0", "process_orders_on_close         = false", "calc_on_every_tick              = true",
             "calc_on_order_fills             = false", "commission_value                = 0", "slippage                        = 0",
             "dynamic_requests                = true", "default_qty_type                = strategy.fixed", "default_qty_value               = 1",
             "initial_capital                 = 10000", "margin_long                     = 0", "margin_short                    = 0"]
@@ -2547,10 +2741,18 @@ def static():
           "TC 30秒 / 1分の UDT 配列 2・切替時点 6) = 100 (上限 127)",
           n_req == 39 and flags == want_flags and sum(tup) == 75 and single == 25 and sum(tup) + single <= 127, f"{n_req} {flags} {tup} {single}")
     lg = "\n".join(ap.strip_comment(x) for x in logic_text(s).split("\n"))
-    check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 2 か所 ((2) の待機の成立と ZCTS-3b の "
-          "接触足の確定時刻の成立)、strategy.exit は profit / loss (ティック) 2 か所、strategy.cancel は ZCTS-3b の両方向同時の取り消し 2 か所だけ、strategy.close なし",
-          not re.search(r"\brequest\.|\bta\.", lg) and not re.search(r"\w\[", lg) and lg.count("strategy.entry(") == 2 and "limit" not in lg
-          and "stop =" not in lg and lg.count("strategy.exit(") == 2 and lg.count("profit = zsXT, loss = zsXT") == 2
+    _raw = logic_text(s).split("// ==== ZCTS early (begin) ====")
+    main_if = "\n".join(ap.strip_comment(x) for x in _raw[0].split("\n"))
+    early = "\n".join(ap.strip_comment(x) for x in _raw[1].split("\n")) if len(_raw) > 1 else ""
+    check("S Logic 区間 (タイミングの写しを除く) に request / ta. / 履歴参照なし。strategy.entry は成行 (limit / stop なし) 3 か所 ((2) の待機の成立と ZCTS-3b の "
+          "接触足の確定時刻の成立は確定した足の処理 (if hlRun and barstate.isconfirmed) の中、ZCTS-3c の早い発注はリアルタイムのまだ確定していない更新だけ)、"
+          "strategy.exit は profit / loss (ティック) 3 か所、strategy.cancel は ZCTS-3b の両方向同時の取り消し 2 か所だけ、strategy.close なし。"
+          "早い経路は Zone・5分足・接触・武装・待機の開始 / 期限を扱わない",
+          not re.search(r"\brequest\.|\bta\.", lg) and not re.search(r"\w\[", lg) and lg.count("strategy.entry(") == 3 and "limit" not in lg
+          and main_if.count("strategy.entry(") == 2 and "\nif hlRun and barstate.isconfirmed\n" in main_if
+          and "\nif hlRun and barstate.isrealtime and not barstate.isconfirmed and cTC" in early and early.count("strategy.entry(") == 1
+          and not any(w in early for w in ("f_lbAdd", "u.nWait +=", "u.w     := true", "f_ztEnd", "st.nBars +=", "f_ztContact", "u.arm  "))
+          and "stop =" not in lg and lg.count("strategy.exit(") == 3 and lg.count("profit = zsXT, loss = zsXT") == 3
           and not re.search(r"strategy\.(close|close_all|cancel_all)\(", code) and code.count("strategy.cancel(") == 2
           and "strategy.cancel(u.id)" in code and 'strategy.cancel("X" + u.id)' in code)
     # inputs
@@ -2606,9 +2808,11 @@ def main():
         check(name, ok, det)
     lib_cases()
     libx_cases()
+    libo_cases()
     zcts3_random(seeds[:4])
     zcts3_same_as_old()
     zcts3_causality()
+    zcts3c_hist_same()
     for path, mark, tf_s, side in IMAGE_CASES:
         found, _ = image_case(path, mark, tf_s, quiet=True)
         check(f"IMG 丸付き画像 {mark} ({tf_s}秒): {side} の TC が成立", any(dr == side for _, dr, _ in found), str(found))
