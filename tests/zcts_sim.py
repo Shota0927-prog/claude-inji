@@ -216,7 +216,8 @@ class Runner:
                    labC1=None, labO1=None, labH2=None, labL2=None, tdSetTxt="", ztFine=fine_of(inp),
                    ztTcOnly=bool(inp["cTC"] and not inp["cTA"] and not inp["cTE"] and not inp["cTD"]),
                    strategy__opentrades__entry_time=lambda i: br.trade.get("t", self.t_of[br.trade["bar"]]),
-                   barstate__isrealtime=False, barstate__ishistory=True, timenow=None, tcOpen=[None, None],
+                   barstate__isrealtime=False, barstate__ishistory=True, timenow=None, tcOpen=[None, None], tcOpenA=[None, None], tcNowA=[None, None],
+                   strategy__closedtrades__exit_time=lambda i: br.closed[i].get("xt", self.t_of[br.closed[i]["xbar"]]),
                    str__format_time=lambda t, f, tz: __import__("datetime").datetime.fromtimestamp(t / 1000, tz=__import__("datetime").timezone.utc)
                    .strftime(f.replace("yyyy", "%Y").replace("MM", "%m").replace("dd", "%d").replace("HH", "%H").replace("mm", "%M").replace("ss", "%S")))
         scratch = dict(env)
@@ -259,6 +260,7 @@ class Runner:
         e.update(time=b["t"], time_close=b.get("tc", b["t"] + M5), bar_index=bi, barstate__isconfirmed=False, barstate__isrealtime=True, barstate__ishistory=False,
                  open=b["o"], high=price, low=price, close=price, d5=False, timenow=tnow,
                  tcOpen=[(tc_open or {}).get(1), (tc_open or {}).get(-1)],
+                 tcOpenA=[None if 1 in (b.get("patB") or ()) else (tc_open or {}).get(1), None if -1 in (b.get("patB") or ()) else (tc_open or {}).get(-1)],
                  strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
         br.bar = bi
         exec(self.code, e)
@@ -294,8 +296,11 @@ class Runner:
         tct = b.get("tcT") or {}
         e["tcNow"] = [tct.get(1, b["t"]) if ("TC", 1) in sigc else None, tct.get(-1, b["t"]) if ("TC", -1) in sigc else None]
         e["tcEdge"] = [tc_chart if ("TCE", 1) in sigc else None, tc_chart if ("TCE", -1) in sigc else None]     # mid STB at the chart close
+        pb = b.get("patB") or ()       # ZCTS-4: sides whose TC on this bar is a pattern B signal (not pattern A)
+        e["tcNowA"] = [None if 1 in pb else e["tcNow"][0], None if -1 in pb else e["tcNow"][1]]
         tco = b.get("tcO") or {}       # ZCTS-3e: the open-time TC of this bar (ltb.tcPeekOpen; read only by the early path)
         e["tcOpen"] = [tco.get(1), tco.get(-1)]
+        e["tcOpenA"] = [None if 1 in pb else tco.get(1), None if -1 in pb else tco.get(-1)]
         p1 = self.prev[-1] if self.prev else None
         p2 = self.prev[-2] if len(self.prev) > 1 else None
         if d5:
@@ -346,6 +351,7 @@ class Runner:
                          tcNow=tc_final[0] if last else [bb["t"] if 1 in gh else None, bb["t"] if -1 in gh else None],
                          tcEdge=tc_final[1] if last else [None, None],
                          strategy__position_size=br.position_size, strategy__opentrades=0 if br.trade is None else 1, strategy__closedtrades=len(br.closed))
+                e["tcNowA"] = [None if 1 in pb else e["tcNow"][0], None if -1 in pb else e["tcNow"][1]]
                 exec(self.code, e)
                 self.n_exec += 1
                 if not last and rollback:
@@ -457,7 +463,7 @@ def oracle(bars, prm, snaps, zones, comb, tims, tim, fine=None):
     br = MBroker()
     fine = fine_of(prm) if fine is None else fine
     half, warm1 = prm["zHalf"], prm["zbWarm1"]
-    dep_t, dep_ms, xt, N = ticks(prm["zcDepW"]), prm["zcDepMin"] * M1, ticks(prm["zsX"]), prm["ztN"]
+    dep_t, dep_ms, xt, N = ticks(prm["zcDepW"]), prm["zcDepMin"] * M1, ticks(prm["zsX"]), prm["ztWm"] // 5
     G = sorted(GI[z] for z in zones)
     AND = comb == "AND" and len(G) > 1
     use_ma = (3 in G, 4 in G)
@@ -785,10 +791,10 @@ def add_sig(bars, seed, p=0.06):
 
 
 POOL = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 22, 23, 0, 1, 2, 19]
-OVS = [dict(), dict(zsX=5, zcDepW=3.0, zcDepMin=15, ztN=3), dict(zsX=10, zHalf=1.0, fbUse=True, ztN=8),
-       dict(zHalf=3.0, zcDepMin=20, fbUse=True, fbFlat="両方向を許可", zbWarm1=200, ztN=4),
-       dict(zsX=5, zHalf=0.5, zcDepW=1.5, zcDepMin=10, zcWarm=300, ztN=2), dict(zsX=10, zcMax=3, ztN=6, zcStart=T0 + 400 * M5, ztUseS=False),
-       dict(ztN=16, zcDepW=1.0, zcDepMin=10, zsX=5)]
+OVS = [dict(), dict(zsX=5, zcDepW=3.0, zcDepMin=15, ztWm=15), dict(zsX=10, zHalf=1.0, fbUse=True, ztWm=40),
+       dict(zHalf=3.0, zcDepMin=20, fbUse=True, fbFlat="両方向を許可", zbWarm1=200, ztWm=20),
+       dict(zsX=5, zHalf=0.5, zcDepW=1.5, zcDepMin=10, zcWarm=300, ztWm=10), dict(zsX=10, zcMax=3, ztWm=30, zcStart=T0 + 400 * M5, ztUseS=False),
+       dict(ztWm=80, zcDepW=1.0, zcDepMin=10, zsX=5)]
 
 
 def random_setup(seed, j=0):
@@ -1014,7 +1020,7 @@ def fixed_suite(src=None):
     rows9 = [UP, TOUCH] + [UP] * 8
     r_n = run(["ZC-D"], rows_bars(rows9, BASE, sig={8: [L("TC")]}))
     r_n1 = run(["ZC-D"], rows_bars(rows9, BASE, sig={9: [L("TC")]}))
-    r_n3 = run(["ZC-D"], rows_bars(rows9, BASE, sig={5: [L("TC")]}), ov=dict(ztN=3))
+    r_n3 = run(["ZC-D"], rows_bars(rows9, BASE, sig={5: [L("TC")]}), ov=dict(ztWm=15))
     ck("F9 待機本数 N = 6: 接触足 2 → 6 本目 (足 8) の合図は有効 (発注)、7 本目 (足 9) は無効 (足 8 で期限切れ)。N = 3 なら足 5 が最後",
        len(r_n.mkts()) == 1 and r_n.mkts()[0][1] == 8 and not r_n1.mkts() and r_n1.u(1).nExp == 1 and not r_n1.hist[8][1][6]
        and r_n1.hist[7][1][6] and len(r_n3.mkts()) == 1, f"{r_n.mkts()} {r_n1.hist[6:10]}")
@@ -1022,14 +1028,14 @@ def fixed_suite(src=None):
     rows10 = [UP, TOUCH, UP, UP, (4308, 4309, 4320, 4320) if False else (4308, 4316, 4307, 4315), (4315, 4316, 4314, 4315),
               (4315, 4316, 4314, 4315), (4315, 4316, 4314, 4315), (4315, 4316, 4301.5, 4306), UP, UP]
     b10 = rows_bars(rows10, BASE, sig={3: [L("TA")], 9: [L("TC")], 10: [L("TC")]})
-    r = run(["ZC-D"], b10, tims=("TA", "TC"), tim="AND", ov=dict(ztN=3))
+    r = run(["ZC-D"], b10, tims=("TA", "TC"), tim="AND", ov=dict(ztWm=15))
     ok, det = orc_ok(r, b10, ["ZC-D"], "OR", ("TA", "TC"), "AND")
     ck("F10 期限切れで成立履歴をリセット: 1 回目の待機で TA 成立 → 期限切れ。離脱 → 2 回目の接触の待機では TC だけ → AND 不成立 (前の TA を持ち越さない)",
        r.u(1).nWait == 2 and r.u(1).nExp >= 1 and not r.mkts() and ok, f"{r.counts()} {r.hist} {det}")
     # F11 an extra contact during a wait does not extend it (departure by 5$ then a new touch while waiting)
     rows11 = [UP, TOUCH, (4308, 4313, 4307.5, 4312), (4312, 4313, 4301.0, 4306), UP, UP, UP, UP, UP, UP]
     b11 = rows_bars(rows11, BASE, sig={9: [L("TC")]})
-    r = run(["ZC-D"], b11, ov=dict(ztN=6))
+    r = run(["ZC-D"], b11, ov=dict(ztWm=30))
     ok, det = orc_ok(r, b11, ["ZC-D"])
     ck("F11 待機中の追加接触 (離脱後に再び武装した帯へ到達) は待機を延長も置換もしない: 見送り「待機中の接触」に数え、最初の接触から 6 本目 (足 8) で期限切れ。"
        "足 9 の合図では発注しない",
@@ -1079,7 +1085,7 @@ def fixed_suite(src=None):
     # F16 re-entry only after a departure: touch, (no departure) touch again -> no new contact; after 5$ away -> new contact
     rows16 = [UP, TOUCH, (4305, 4306, 4302.5, 4305), (4305, 4306, 4301.8, 4305), (4308, 4313, 4307.5, 4312), (4312, 4313, 4301.5, 4306)]
     b16 = rows_bars(rows16, BASE)
-    r = run(["ZC-D"], b16, ov=dict(ztN=1))
+    r = run(["ZC-D"], b16, ov=dict(ztWm=5))
     ok, det = orc_ok(r, b16, ["ZC-D"])
     ck("F16 再エントリー (ZCS の離脱規則): 接触中は武装しない (帯の近くに居続けても、待機が終わっても新しい接触にならない)。帯から 5 ドル以上離れて離脱した足の終わりに"
        "武装し、次の到達で 2 回目の接触・待機",
@@ -1116,15 +1122,15 @@ def fixed_suite(src=None):
     two = zr.merge(zr.zc(2, 1, 4306.0), zr.zc(3, -1, 4300.0))
     rows22 = [(4315, 4316, 4312, 4313), (4313, 4314, 4307, 4310), (4310, 4310, 4300, 4301), (4297.5, 4297.8, 4296, 4297), (4297, 4297.8, 4296, 4297)]
     b22 = rows_bars(rows22, two, start=4315.0)
-    r = run(["ZC-D", "ZC-W"], b22, "OR", ov=dict(ztN=1))
+    r = run(["ZC-D", "ZC-W"], b22, "OR", ov=dict(ztWm=5))
     ok, det = orc_ok(r, b22, ["ZC-D", "ZC-W"], "OR")
     ck("F22 接触の帯 = 触れた候補帯の範囲 (ZCS): 2 つの帯 (4304〜4308・4298〜4302) に触れた後は 4298〜4308。下端の 0.2 ドル外側では離脱しない (5 ドル未満)",
        r.hist[3][1][:3] == (True, tk(4298), tk(4308)) and r.hist[4][1][0] and r.hist[5][1][0] and ok, f"{r.hist} {det}")
     # ---- ZCTS-1b (1): a wait that ends on a bar does not let that bar's contact start a new one
     rowsG = [UP, TOUCH, (4308, 4313, 4307.5, 4312), (4312, 4313, 4308, 4312), (4312, 4313, 4301.0, 4306), UP, UP, UP]
-    rg1 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztN=3))
-    rg2 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={5: [L("TC")], 6: [L("TC")]}), ov=dict(ztN=3))
-    rg3 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztN=2))
+    rg1 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztWm=15))
+    rg2 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={5: [L("TC")], 6: [L("TC")]}), ov=dict(ztWm=15))
+    rg3 = run(["ZC-D"], rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ov=dict(ztWm=10))
     okg1, dg1 = orc_ok(rg1, rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ["ZC-D"])
     okg3, dg3 = orc_ok(rg3, rows_bars(rowsG, BASE, sig={6: [L("TC")]}), ["ZC-D"])
     ck("G1 N 本目 (足 5) の期限切れと追加接触が同じ足: 待機を始め直さない (見送り「待機中の接触」)。次の足の合図でも発注しない。オラクルと一致",
@@ -1191,21 +1197,21 @@ def fixed_suite(src=None):
        and len(rh2.mkts()) == 1 and rh2.mkts()[0][4].startswith("L ZC-D ") and okh2, f"{rh2.hist} {rh2.counts()} {dh2}")
     rowsH3 = [(4320, 4321, 4311, 4316), (4316, 4317, 4313, 4314), (4314, 4315, 4313, 4314), (4314, 4315, 4301, 4305), UP, UP]
     bH3 = rows_bars(rowsH3, fAB, feeds={3: bad_ze}, sig={5: [L("TC")]}, start=4320.0)
-    rh3 = run(selAB, bH3, "OR", ov=dict(ztN=1))
+    rh3 = run(selAB, bH3, "OR", ov=dict(ztWm=5))
     okh3, dh3 = orc_ok(rh3, bH3, selAB, "OR")
     ck("H3 B への正常な接触で接触中 (足 1) → B が異常になった足 3 でその接触中を解除 (「異常による接触解除」1、離脱には数えない) → A を武装し、足 4 の到達で待機・発注",
        rh3.hist[1][1][0] and rh3.hist[2][1][0] and not rh3.hist[3][1][0] and rh3.hist[3][1][3:6] == (True, tk(4298), P02) and rh3.u(1).nBadOn == 1
        and rh3.u(1).nWait == 2 and len(rh3.mkts()) == 1 and rh3.mkts()[0][4].startswith("L ZC-D ") and okh3, f"{rh3.hist} {rh3.counts()} {dh3}")
     rowsH4 = [(4320, 4321, 4311, 4316), (4316, 4317, 4309, 4311), (4311, 4312, 4309, 4311), (4311, 4312, 4309, 4311)]
     bH4 = rows_bars(rowsH4, fAB, feeds={3: bad_ze, 4: {"zeProto": 20001}}, start=4320.0)
-    rh4 = run(selAB, bH4, "OR", ov=dict(ztN=1))
+    rh4 = run(selAB, bH4, "OR", ov=dict(ztWm=5))
     okh4, dh4 = orc_ok(rh4, bH4, selAB, "OR")
     ck("H4 B の復旧: 異常の足 3 で接触中を解除 → 復旧した足 4 で価格がまだ B の帯 (4308〜4312) にあれば、その足の接触で再び接触中になる "
        "(武装した帯への到達ではないので待機は始まらない。次の待機は離脱 → 武装 → 到達から)",
        rh4.hist[2][1][0] and not rh4.hist[3][1][0] and rh4.hist[4][1][0] and not rh4.hist[4][1][3] and rh4.u(1).nWait == 1 and rh4.u(1).nBadOn == 1 and okh4,
        f"{rh4.hist} {rh4.counts()} {dh4}")
     bH5 = rows_bars([UP, TOUCH, UP, (4308, 4313, 4307.5, 4312), UP], zr.merge(zeF, zcF), feeds={3: bad_ze})
-    rh5 = run(["ZC-D", "ZE-4H"], bH5, "AND", ov=dict(ztN=1))
+    rh5 = run(["ZC-D", "ZE-4H"], bH5, "AND", ov=dict(ztWm=5))
     okh5, dh5 = orc_ok(rh5, bH5, ["ZC-D", "ZE-4H"], "AND")
     ck("H5 AND (ZC-D × ZE-4H) の接触中に ZE だけが異常 (一部の根拠だけ) → 接触中は解除せず、前の帯 (4298〜4302) のまま離脱 (足 4 で 5 ドル以上) を待つ",
        rh5.hist[2][1][:3] == (True, tk(4298), P02) and rh5.hist[3][1][:3] == (True, tk(4298), P02) and not rh5.hist[4][1][0] and rh5.u(1).nBadOn == 0
@@ -1572,7 +1578,7 @@ def zcts3_cases(src=None):
     rows4b = [UP, TOUCH, AW5, (4313, 4314, 4301.5, 4306), UP, UP]
     b5, b1 = m1_rows_bars(rows4b, zr.zc(2, 1, 4300.0), tc1={(4, 0): [L]})
     at_close(b1, (4, 4))
-    rc5 = run(["ZC-D"], b1, ov=dict(TC5, ztN=12))
+    rc5 = run(["ZC-D"], b1, ov=dict(TC5, ztWm=60))
     ck("WC2 5分単独: 足の開始時点で待機中 → 同じ 5分足 4 で待機が成立して終了 + 再接触 + 確定時刻の TC → 発注は 1 回、新しい待機は作らない (待機中の接触)",
        len(rc5.mkts()) == 1 and rc5.u(1).nWait == 1 and rc5.u(1).nSk[0] == 1 and rc5.u(1).nOrd == 1 and orc1(rc5, b1, b5, ["ZC-D"])[0], f"{rc5.counts()} {rc5.mkts()}")
     # ZCTS-3c ①: realtime updates (calc_on_every_tick). The wait started on the 1-minute bar 00:11; the bar 00:12's open completes a TC (open-time
@@ -1684,7 +1690,7 @@ def zcts3_cases(src=None):
     #     5-minute bar" for the contact found at its close (ZCTS-1b: no new wait from that bar)
     rows13 = [UP, TOUCH, (4308, 4313, 4307.5, 4312), (4312, 4313, 4301.8, 4306), UP, UP]
     b5, b1 = m1_rows_bars(rows13, zr.zc(2, 1, 4300.0), tc1={(4, 0): [L]})
-    r13 = run(["ZC-D"], b1, ov=dict(TC5, ztN=12))
+    r13 = run(["ZC-D"], b1, ov=dict(TC5, ztWm=60))
     ck("W13 5分の接触 × ZCTS-1b: 5分足 4 の最初の 1分足の TC で待機が成立・終了 → 同じ 5分足 4 の確定で見つかった接触 (離脱後の武装に到達) は「待機中の接触」"
        "(その 5分足の開始時点で待機中だったため。新しい待機は始めない)",
        len(r13.mkts()) == 1 and r13.u(1).nWait == 1 and r13.u(1).nCt == 2 and r13.u(1).nSk[0] == 1 and orc1(r13, b1, b5, ["ZC-D"])[0], f"{r13.counts()}")
@@ -1773,7 +1779,7 @@ def add_tc1(b1, seed, p=0.03):
 
 Z3_SETUPS = [(["ZC-D", "ZC-W"], "OR", ("TC",), "OR", TC1), (["ZB-5m", "ZC-4H"], "AND", ("TC",), "OR", dict(TC1, tcU15=True)),
              (["ZC-1H", "ZD-4H", "ZF-FVG-1H"], "OR", ("TC",), "OR", TC5), (["ZC-D", "ZE-4H"], "OR", ("TC", "TE"), "OR", TC1),
-             (["ZB-1m", "ZC-4H"], "OR", ("TC", "TA"), "AND", TC15), (["ZC-1H", "ZC-4H", "ZB-5m"], "AND", ("TC",), "OR", dict(TC1, ztN=3, zcDepMin=10))]
+             (["ZB-1m", "ZC-4H"], "OR", ("TC", "TA"), "AND", TC15), (["ZC-1H", "ZC-4H", "ZB-5m"], "AND", ("TC",), "OR", dict(TC1, ztWm=15, zcDepMin=10))]
 
 
 def zcts3_random(seeds):
@@ -2208,6 +2214,103 @@ def zcts3f_cases():
         want[nm] = ([idx], [(d, tk(b1[idx]["o"] + 0.4 * d), idx)], 1)
     ck("F5 リアルタイムの最初の更新での発注: 1分単独 (00:12) / 5分単独 (5分足 3 の最初の 1分足 00:15)、LONG / SHORT → 次の更新の価格で約定、発注 1 回",
        got == want, f"{got}")
+    return res
+
+
+def zcts4_cases():
+    """ZCTS-4: the wait control of TC-only settings (minimal cases): the deadline in time, the opposite breakout A / B / C, re-entry A / B / C,
+    discarded signals and no duplicate orders"""
+    res = []
+
+    def ck(name, ok, det=""):
+        res.append((name, bool(ok), det))
+
+    def tm(i):
+        return zr.T0 + i * M1
+
+    def run(m1rows, sig, ov=TC1, rows=None, fb=None, tct=None, patB=()):
+        b5, b1 = m1_rows_bars(rows or [UP] * 12, zr.zc(2, 1, 4300.0), m1rows=m1rows)
+        for i in sig:
+            b1[i]["sig"] = set(b1[i]["sig"]) | {("TC", 1)}
+        for i, t in (tct or {}).items():
+            b1[i]["sig"] = set(b1[i]["sig"]) | {("TC", 1)}
+            b1[i]["tcT"] = {1: t}
+        for i in patB:
+            b1[i]["patB"] = {1}
+        if fb:
+            for i, x in enumerate(b1):
+                x["fb"] = fb(i)
+        return Runner(["ZC-D"], "OR", ("TC",), "OR", ov).run(b1)
+
+    def mk(r):
+        return [m[1] for m in r.mkts()]
+
+    TOUCH1 = (4308, 4308.5, 4301.5, 4305)
+    AWAY = (4312, 4314, 4309, 4313)
+    # D1 deadline, 1-minute contact (00:11, confirmed 00:12) -> deadline 00:42: the open-time signal of the bar 00:42 (= the deadline) is valid,
+    #    00:43 is not; an additional contact (after a departure, 00:13) does not extend
+    ra = run({(2, 1): TOUCH1}, [42])
+    rb = run({(2, 1): TOUCH1}, [43])
+    rc = run({(2, 1): TOUCH1, (2, 2): AWAY, (2, 3): TOUCH1}, [43])
+    ck("Z1 待機期限 (1分の接触 00:11、確定 00:12 → 期限 00:42): 成立時刻 = 期限ちょうど (00:42) の合図は有効、00:43 は無効 (期限切れ 1)。"
+       "待機中の追加接触 (離脱後 00:13) で延長しない (00:43 は無効・待機中の接触 1)",
+       mk(ra) == [42] and ra.u(1).wDead == tm(42) and not mk(rb) and rb.u(1).nExp == 1 and not mk(rc) and rc.u(1).nSk[0] == 1 and rc.u(1).nWait == 1,
+       f"{mk(ra)} {mk(rb)} {rb.counts()} {mk(rc)} {rc.counts()}")
+    # D2 deadline, 5-minute contact (5-minute bar 2, confirmed 00:15) -> deadline 00:45
+    rows4c = [UP, TOUCH] + [UP] * 10
+    rd = run({}, [45], ov=TC5, rows=rows4c)
+    re_ = run({}, [46], ov=TC5, rows=rows4c)
+    ck("Z2 待機期限 (5分の接触 = 5分足 2、確定 00:15 → 期限 00:45 = 従来の 5分足 6 本と同じ時刻): 00:45 の合図は有効、00:46 は無効",
+       mk(rd) == [45] and rd.u(1).wDead == tm(45) and not mk(re_) and re_.u(1).nExp == 1, f"{mk(rd)} {mk(re_)} {re_.counts()}")
+    # B1..B3 breakout (LONG: the contact band's lower edge 4298), judged on the confirmed close of the contact bar timeframe (1 minute here)
+    BRK = (4300, 4300.5, 4296, 4297)      # close 4297 < 4298
+    WICK = (4300, 4300.5, 4296, 4299)     # low below, close 4299 inside -> not a breakout
+    BACK = (4299.5, 4300.5, 4299, 4300)   # close 4300 >= 4298 -> back inside
+    BRK2 = (4297, 4297.5, 4296.5, 4297)   # still below
+    rA = run({(2, 1): TOUCH1, (2, 2): BRK}, [13], ov=dict(TC1, ztBrM="A"))
+    rC = run({(2, 1): TOUCH1, (2, 2): BRK}, [13], ov=dict(TC1, ztBrM="C"))
+    rCw = run({(2, 1): TOUCH1, (2, 2): WICK}, [13], ov=dict(TC1, ztBrM="C"))
+    rB = run({(2, 1): TOUCH1, (2, 2): BRK, (2, 3): BRK2, (2, 4): BACK}, [13, 15], ov=dict(TC1, ztBrM="B"))
+    rB2 = run({(2, 1): TOUCH1, (2, 2): BRK, (2, 3): BRK2, (2, 4): BACK}, [13], ov=dict(TC1, ztBrM="B"))
+    rB3 = run({(2, 1): TOUCH1, (2, 2): BRK, (2, 3): BRK2, (2, 4): BACK}, [14], ov=dict(TC1, ztBrM="B"))
+    ck("Z3 突き抜け (LONG = 下限 4298 を確定終値で下回る): A = 入れる / C = 突き抜けた確定足で待機解除 (後の合図で入らない)・ヒゲだけ (終値 4299) では解除しない / "
+       "B = 制限中 (00:13) の合図は破棄、終値が下限以上に戻った後 (00:14 の確定) の新しい合図 (00:15) で入る。制限中の合図を復帰後に使わない。"
+       "制限中に確定した足 (00:14) の合図も破棄 (合図の可否は直前に確定した足の状態)",
+       mk(rA) == [13] and not mk(rC) and rC.u(1).nBrk == 1 and not rC.u(1).w and mk(rCw) == [13]
+       and mk(rB) == [15] and rB.u(1).nBrkD == 1 and rB.u(1).nBrk == 1 and not mk(rB2) and rB2.u(1).nBrkD == 1 and rB2.u(1).w is False
+       and not mk(rB3) and rB3.u(1).nBrkD == 1,
+       f"{mk(rA)} {mk(rC)} {rC.counts()} {mk(rCw)} {mk(rB)} {rB.u(1).nBrkD} {mk(rB2)} {mk(rB3)}")
+    # R re-entry (X = 5): the signal 00:12 -> order -> filled 00:13 (4304) -> TP 4309 in 00:14 -> flat
+    E12 = (4304, 4305, 4303, 4304)
+    E13 = (4304, 4305, 4303.5, 4304.5)
+    E14 = (4305, 4310, 4304.5, 4309.5)
+    Q = (4309.5, 4310, 4309, 4309.5)
+    base = {(2, 1): TOUCH1, (2, 2): E12, (2, 3): E13, (2, 4): E14, (3, 0): Q, (3, 1): Q, (3, 2): Q}
+    rRB = run(base, [12, 16], ov=dict(TC1, zsX=5, ztReM="B"))
+    rRBp = run(base, [12, 16], ov=dict(TC1, zsX=5, ztReM="B"), patB=[16])
+    rRBh = run(base, [12, 13], ov=dict(TC1, zsX=5, ztReM="B"))
+    rRBx = run(base, [12, 14], ov=dict(TC1, zsX=5, ztReM="B"))
+    rRBd = run(base, [12, 43], ov=dict(TC1, zsX=5, ztReM="B"))
+    rRA = run(base, [12, 16], ov=dict(TC1, zsX=5, ztReM="A"))
+    reb = dict(base)
+    reb.update({(3, 0): AWAY, (3, 1): TOUCH1})       # departure (00:15) and a new contact (00:16) within the first wait's deadline
+    rRA2 = run(reb, [12, 17], ov=dict(TC1, zsX=5, ztReM="A"))
+    rRC2 = run(reb, [12, 17], ov=dict(TC1, zsX=5, ztReM="C"))
+    ck("Z4 再エントリー: B = 決済 (00:14 の TP) 後に成立したパターン A の新しい合図 (00:16) で再エントリー (期限は延長しない)。パターン B の合図・保有中 (00:13) の合図・"
+       "決済の足 (00:14) の合図・期限後 (00:43) の合図では入らない / A = 発注した待機は終わり、決済後の合図では入らない。離脱後の新しい接触 (00:16) の待機なら入る / "
+       "C = 最初のエントリーの期限 (00:42) までは新しい接触でも待機を作らない",
+       mk(rRB) == [12, 16] and rRB.u(1).nRe == 1 and rRB.u(1).wDead == tm(42) and mk(rRBp) == [12] and mk(rRBh) == [12] and mk(rRBx) == [12]
+       and mk(rRBd) == [12] and mk(rRA) == [12] and mk(rRA2) == [12, 17] and rRA2.u(1).nWait == 2 and mk(rRC2) == [12] and rRC2.u(1).nReB == 1
+       and rRC2.u(1).nWait == 1,
+       f"B {mk(rRB)} {mk(rRBp)} {mk(rRBh)} {mk(rRBx)} {mk(rRBd)} A {mk(rRA)} {mk(rRA2)} C {mk(rRC2)} {rRC2.counts()}")
+    # S skipped signals are discarded and the wait goes on; no reuse of the same signal; a new signal is required
+    rS1 = run({(2, 1): TOUCH1}, [12], ov=dict(TC1, fbUse=True), fb=lambda i: -1 if i < 13 else 1)
+    rS2 = run({(2, 1): TOUCH1}, [12], ov=dict(TC1, fbUse=True), fb=lambda i: -1 if i < 13 else 1, tct={13: tm(12)})
+    rS3 = run({(2, 1): TOUCH1}, [12, 16], ov=dict(TC1, fbUse=True), fb=lambda i: -1 if i < 13 else 1)
+    ck("Z5 見送り・重複: フィルターで見送った合図 (00:12) は破棄、待機は継続 (見送り 1・破棄 1・待機中)。同じ合図 (成立 00:12) を次の足でも受け取っても使わない / "
+       "フィルターが変わった後も古い合図で遅れて入らず、新しい合図 (00:16) で入る (発注 1 回)",
+       not mk(rS1) and rS1.u(1).nSk[3] == 1 and rS1.u(1).nDrop == 1 and rS1.u(1).nExp == 1 and not mk(rS2) and mk(rS3) == [16] and rS3.u(1).nOrd == 1,
+       f"{mk(rS1)} {rS1.counts()} {mk(rS2)} {mk(rS3)}")
     return res
 
 
@@ -3183,7 +3286,7 @@ def static():
           "(TA / TC / TD / TE の詳細・タイミングの選択 cTA OFF / cTC ON / cTE ON / cTD OFF・結合 OR) は Lab と同じ。待機本数 N 初期 6・LONG / SHORT とも有効",
           len(shared_z) >= 75 and all(mi[k] == zi[k] for k in shared_z) and len(shared_l) >= 100
           and all(mi[k] == li[k] for k in shared_l if k != "tcHtfOn") and mi["tcHtfOn"] is False and li["tcHtfOn"] is True and mi["tcWhen"] == "TC_WHEN_X" and 'TC_WHEN_X = "切替時点 (前の足の確定で判定)"' in s
-          and all(k in shared_l for k in ("cTA", "cTC", "cTE", "cTD", "cTim")) and mi["ztN"] == 6 and mi["ztUseL"] and mi["ztUseS"],
+          and all(k in shared_l for k in ("cTA", "cTC", "cTE", "cTD", "cTim")) and mi["ztWm"] == 30 and mi["ztUseL"] and mi["ztUseS"],
           f"{len(shared_z)} {len(shared_l)} {[k for k in shared_z if mi[k] != zi[k]]} {[k for k in shared_l if mi[k] != li[k]]}")
     labels = re.findall(r'input\.\w+\([^,]+, "([^"]+)"', code)
     check("S 特殊波形: 入力欄は作らない (未実装)。説明と表に「未実装」と明記",
@@ -3232,6 +3335,8 @@ def main():
         check(name, ok, det)
     zcts3e_random()
     for name, ok, det in zcts3f_cases():
+        check(name, ok, det)
+    for name, ok, det in zcts4_cases():
         check(name, ok, det)
     for path, mark, tf_s, side in IMAGE_CASES:
         found, _ = image_case(path, mark, tf_s, quiet=True)
